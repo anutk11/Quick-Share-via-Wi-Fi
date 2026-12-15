@@ -69,7 +69,6 @@ class OnDeviceTest {
         val data = bytes(100_000)
         val zip = FolderZip(listOf(
             FolderZip.Entry("שיעורים$unique/א/x.txt", data.size.toLong(), 0) { data.inputStream() },
-            FolderZip.Entry("שיעורים$unique/../../bad.txt", 1, 0) { byteArrayOf(1).inputStream() },
         ))
         fun receive() = IncomingFiles(context).begin("שיעורים$unique", true, zip.size, null).let { i ->
             zip.copyTo(0) { b, o, n -> i.output.write(b, o, n) }

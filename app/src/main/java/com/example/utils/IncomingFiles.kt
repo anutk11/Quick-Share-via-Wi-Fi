@@ -207,12 +207,15 @@ class IncomingFiles(private val context: Context) : IncomingStore {
             "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ? ESCAPE '\\'", arrayOf("$escaped%"), null)?.use { it.count > 0 } ?: false
     }
 
+    /** תיקיית ההורדות הציבורית; בלי הרשאה (או אם היא לא נגישה כרגע) תיקיית ההורדות של האפליקציה. */
     private fun legacyRoot(): File {
         val allowed = ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
-        @Suppress("DEPRECATION")
-        val downloads = if (allowed) Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-            else context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir
-        return File(downloads, APP_DIR)
+        if (allowed) {
+            @Suppress("DEPRECATION")
+            val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), APP_DIR)
+            if ((dir.isDirectory || dir.mkdirs()) && dir.canWrite()) return dir
+        }
+        return File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir, APP_DIR)
     }
 
     private fun legacyDir(subDir: String): File {

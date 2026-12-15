@@ -82,17 +82,7 @@ def test_find_free_port_skips_busy_port():
 
 def test_discovered_peer_updates_port_for_existing_contact():
     with tempfile.TemporaryDirectory() as tmpdir:
-        app = main_module.ChatApp.__new__(main_module.ChatApp)
-        app.my_id = 'my-id'
-        app.my_name = 'me'
-        app.port = 5050
-        app.db = db_module.DatabaseManager(os.path.join(tmpdir, 'contacts.db'))
-        app._push_contacts = lambda: None
-        app._peer_proto, app._peer_platform = {}, {}
-        app.current_chat_id = None
-        app.current_chat_ip = None
-        app.current_chat_port = None
-        app._resolve_contact_port = lambda *args, **kwargs: 5050
+        app = main_module.ChatApp(base_dir=tmpdir, start_services=False)
 
         app.db.add_or_update_contact('peer-1', 'מחשב 1', '192.168.1.10', port=5050)
         app.on_peer_discovered('peer-1', 'מחשב 1', '192.168.1.10', peer_port=6000)

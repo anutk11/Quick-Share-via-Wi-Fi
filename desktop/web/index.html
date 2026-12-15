@@ -121,9 +121,10 @@
         }
         .contact-name { font-weight: 700; margin-bottom: 5px; display: flex; align-items: center; gap: 8px; }
         .contact-name::before {
-            content: ''; width: 9px; height: 9px; border-radius: 50%;
-            background: var(--primary); box-shadow: 0 0 8px var(--primary); flex: none;
+            content: ''; width: 9px; height: 9px; border-radius: 50%; background: var(--text-muted); flex: none;
         }
+        .contact-item.online .contact-name::before { background: #34d399; box-shadow: 0 0 8px #34d399; }
+        .contact-item:not(.online) .contact-name { color: var(--text-muted); }
         .contact-ip { font-size: 13px; color: var(--text-muted); }
 
         .add-contact-btn {
@@ -308,7 +309,7 @@
 
         <div class="sidebar">
             <div class="sidebar-header" style="display:flex; justify-content:space-between; align-items:center;">
-                <span>מחשבים מחוברים</span>
+                <span>מחשבים</span>
                 <button class="btn-mini" style="padding:6px 10px;" title="רענן מכשירים מחוברים לנקודה חמה" onclick="refreshConnectedDevices()"><i class="fa-solid fa-rotate"></i></button>
             </div>
             <div class="contact-list" id="contact-list">
@@ -355,13 +356,36 @@
                 <label class="switch"><input type="checkbox" id="set-theme" onchange="toggleThemeFromSwitch()"><span class="slider"></span></label>
             </div>
             <div class="toggle-row">
-                <span>מחק קבצים שלא נשמרו בסגירת התוכנה</span>
+                <span>שמור אוטומטית כל קובץ שמתקבל</span>
+                <label class="switch"><input type="checkbox" id="set-auto-save"><span class="slider"></span></label>
+            </div>
+            <div class="toggle-row">
+                <span>בקש אישור לפני קבלת קבצים ממחשב לא מוכר</span>
+                <label class="switch"><input type="checkbox" id="set-ask-receive"><span class="slider"></span></label>
+            </div>
+            <div class="toggle-row">
+                <span>בסגירה, שאל מה לעשות עם קבצים שלא נשמרו</span>
                 <label class="switch"><input type="checkbox" id="set-delete-unsaved"><span class="slider"></span></label>
             </div>
 
             <div style="margin-top:22px; display:flex; gap:10px; justify-content:flex-end;">
                 <button class="btn-mini" onclick="closeModal('settings-modal')">ביטול</button>
                 <button class="btn-primary" onclick="saveSettings()">שמור הגדרות</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- שאלה לפני קבלת קובץ ממחשב לא מוכר -->
+    <div class="modal-overlay" id="receive-modal">
+        <div class="modal" role="dialog" aria-labelledby="receive-title">
+            <h2 id="receive-title"><i class="fa-solid fa-inbox"></i> לקבל את הקובץ?</h2>
+            <p style="margin:0 0 6px;"><b id="receive-sender"></b> רוצה לשלוח לך:</p>
+            <p style="margin:0; word-break:break-all;"><b id="receive-name"></b> <span id="receive-size"></span></p>
+            <p style="color:var(--text-muted); font-size:13px;">כתובת: <span id="receive-ip"></span>. בלי תשובה תוך דקה הבקשה נדחית.</p>
+            <div style="margin-top:18px; display:flex; gap:10px; flex-wrap:wrap;">
+                <button class="btn-primary" onclick="answerReceive('always')">קבל תמיד ממנו</button>
+                <button class="btn-mini" onclick="answerReceive('once')">קבל הפעם</button>
+                <button class="btn-mini" onclick="answerReceive('reject')">דחה</button>
             </div>
         </div>
     </div>
@@ -467,7 +491,8 @@
 // --- העברות: שורה לכל העברה, עם כמות, מהירות, זמן שנותר וביטול ---
         const activeTransfers = new Set();
         const BUSY_TEXT = {
-            queued: 'ממתין בתור', preparing: 'מכין את הקבצים...', connecting: 'מתחבר...'
+            queued: 'ממתין בתור', preparing: 'מכין את הקבצים...', connecting: 'מתחבר...',
+            waiting: 'ממתין שהצד השני יאשר לקבל...', retrying: 'החיבור נקטע. מנסה שוב וממשיך מאותה נקודה...'
         };
 
         function humanSize(n) {
@@ -528,13 +553,42 @@
             close.textContent = ended ? 'סגור' : 'ביטול';
             close.onclick = ended ? () => row.remove() : () => { close.disabled = true; eel.cancel_transfer(t.id)(); };
             close.disabled = false;
-            if (t.state === 'done' || t.state === 'cancelled') setTimeout(() => row.remove(), 5000);
+            clearTimeout(row.removal);
+            if (t.state === 'done' || t.state === 'cancelled') row.removal = setTimeout(() => row.remove(), 5000);
         }
 
         // סגירת החלון באמצע העברה קוטעת אותה, ולכן מבקשים אישור
         window.addEventListener('beforeunload', function(e) {
             if (activeTransfers.size) { e.preventDefault(); e.returnValue = ''; }
         });
+
+        // --- שאלות "לקבל את הקובץ?", אחת אחרי השנייה ---
+        let receiveQuestions = [];
+        eel.expose(ask_receive);
+        function ask_receive(request) {
+            receiveQuestions.push(request);
+            showReceiveQuestion();
+        }
+        eel.expose(close_receive_question);
+        function close_receive_question(id) {
+            receiveQuestions = receiveQuestions.filter(q => q.id !== id);
+            showReceiveQuestion();
+        }
+        function showReceiveQuestion() {
+            const q = receiveQuestions[0];
+            document.getElementById('receive-modal').classList.toggle('active', !!q);
+            document.title = (q ? '❗ קובץ ממתין לאישור - ' : '') + 'YeshivaConnect';
+            if (!q) return;
+            document.getElementById('receive-sender').textContent = q.sender;
+            document.getElementById('receive-name').textContent = (q.folder ? '📁 ' : '📄 ') + q.name;
+            document.getElementById('receive-size').textContent = '(' + humanSize(q.size) + ')';
+            document.getElementById('receive-ip').textContent = q.ip;
+        }
+        function answerReceive(answer) {
+            const q = receiveQuestions.shift();
+            if (q) eel.answer_receive(q.id, answer)();
+            showReceiveQuestion();
+        }
 
         eel.expose(restore_message);
         function restore_message(text) {
@@ -589,6 +643,8 @@
                 document.getElementById('set-key').value = s.hotspot_key || '';
                 document.getElementById('set-theme').checked = (s.theme === 'light');
                 document.getElementById('set-delete-unsaved').checked = (s.delete_unsaved_on_close !== false);
+                document.getElementById('set-auto-save').checked = !!s.auto_save;
+                document.getElementById('set-ask-receive').checked = (s.ask_before_receive !== false);
                 document.getElementById('settings-modal').classList.add('active');
             });
         }
@@ -599,6 +655,8 @@
                 hotspot_ssid: document.getElementById('set-ssid').value.trim(),
                 hotspot_key: document.getElementById('set-key').value.trim(),
                 theme: document.getElementById('set-theme').checked ? 'light' : 'dark',
+                auto_save: document.getElementById('set-auto-save').checked,
+                ask_before_receive: document.getElementById('set-ask-receive').checked,
                 delete_unsaved_on_close: document.getElementById('set-delete-unsaved').checked
             };
             eel.set_settings(newSettings)(function(saved) {
@@ -841,7 +899,7 @@
             list.innerHTML = '';
             contacts.forEach(c => {
                 const div = document.createElement('div');
-                div.className = 'contact-item' + (currentChatId === c.id ? ' active' : '');
+                div.className = 'contact-item' + (currentChatId === c.id ? ' active' : '') + (c.online ? ' online' : '');
                 div.id = 'contact-' + encodeURIComponent(c.id);
 
                 const nameEl = document.createElement('div');
@@ -850,14 +908,15 @@
 
                 if (c.confirmed) {
                     const lock = document.createElement('span');
-                    lock.title = 'זהות מאומתת — אחרים לא יכולים להתחזות למחשב הזה';
-                    lock.innerText = ' 🔒';
+                    lock.title = 'זהות מאומתת: אחרים לא יכולים להתחזות למחשב הזה.' +
+                        (c.encrypted ? ' כל התוכן מוצפן.' : ' התוכן לא מוצפן, כי שם מותקנת גרסה ישנה או אפליקציית הטלפון.');
+                    lock.innerText = c.encrypted ? '🔒' : '🔓';
                     nameEl.appendChild(lock);
                 }
 
                 const ipEl = document.createElement('div');
                 ipEl.className = 'contact-ip';
-                ipEl.innerText = c.ip;
+                ipEl.innerText = (c.online ? 'מחובר' : 'לא מחובר') + ' · ' + c.ip;
 
                 const actions = document.createElement('div');
                 actions.style.marginTop = '8px';
@@ -1046,7 +1105,7 @@
         // files: [{file, path}] ; kind: 'file' | 'folder' ; name: שם הקובץ/התיקייה
         async function uploadDropped(contactId, kind, name, files) {
             const total = files.reduce((sum, f) => sum + f.file.size, 0);
-            const session = await eel.drop_begin(contactId, kind, name, total)();
+            const session = await eel.drop_begin(contactId, kind, name, total, kind === 'file' ? files[0].file.lastModified : 0)();
             if (!session) return;
             try {
                 for (const { file, path } of files) {

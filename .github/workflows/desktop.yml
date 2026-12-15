@@ -26,7 +26,7 @@ jobs:
           python-version: "3.12"
       - run: pip install -r requirements.txt pytest pyinstaller
       - name: Tests
-        run: python -m pytest -q
+        run: python -m pytest -q -o faulthandler_timeout=120
       - name: Build EXE
         run: pyinstaller --noconfirm YeshivaConnect.spec
       - name: Start the EXE and check that the window is served

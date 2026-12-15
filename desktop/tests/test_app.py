@@ -26,6 +26,7 @@ def make_app(tmp_path, name):
     base.mkdir()
     app = main.ChatApp(base_dir=str(base), start_services=False)
     app.my_name = name
+    app.settings['ask_before_receive'] = False     # לאישור יש בדיקות משלו
     import threading
     threading.Thread(target=app._transfer_worker, daemon=True).start()
     app.sock.start_server()

@@ -114,7 +114,7 @@ class Endless:
     size = 10 * 1024 ** 3
     skipped = ()
 
-    def chunks(self):
+    def chunks(self, skip=0):
         while True:
             yield b'x' * 65536
 

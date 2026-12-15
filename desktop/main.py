@@ -26,9 +26,9 @@ import eel
 from database_manager import DatabaseManager
 from drop_server import DropServer
 from network_manager import NetworkManager, generate_key, generate_ssid, is_valid_key, is_valid_ssid
-from socket_manager import (MAX_TRANSFER_BYTES, PROTOCOL_VERSION, SEND_ERRORS, DISK_RESERVE_BYTES, DiscoveryManager, SocketManager,
+from socket_manager import (APPROVAL_TIMEOUT, CAPS, MAX_TRANSFER_BYTES, PROTOCOL_VERSION, SEND_ERRORS, DISK_RESERVE_BYTES, DiscoveryManager, SocketManager,
                             local_ipv4s, sanitize_filename, unique_path, verify_mac)
-from sources import FolderSource, ReaderSource, long_path
+from sources import FileSource, FolderSource, ReaderSource, fingerprint, long_path
 from transfers import TransferCancelled
 from ui_bridge import ui
 from web_share import WebShareManager
@@ -45,6 +45,8 @@ DANGEROUS_EXTENSIONS = {
 }
 
 HELLO_INTERVAL_SECONDS = 20       # לכל היותר hello אחד לכל מחשב+כתובת בפרק זמן זה
+ONLINE_SECONDS = 12               # כל מחשב משדר כל 3 שניות; אחרי ארבעה שידורים חסרים הוא נחשב מנותק
+RETRY_DELAYS = (2, 3, 5, 10, 15, 20, 30, 30)   # ניסיונות חוזרים אחרי ניתוק באמצע העברה
 REJECT_NOTIFY_SECONDS = 60        # לא להציף בהתראות על הודעות שנחסמו
 
 
@@ -118,6 +120,12 @@ class ChatApp:
         # מה כל מכשיר הודיע על עצמו בשידור: גרסת פרוטוקול ופלטפורמה
         self._peer_proto = {}
         self._peer_platform = {}
+        self._peer_caps = {}
+        self._last_seen = {}            # id -> (זמן, כתובת) של השידור האחרון
+        self._online = set()
+        self._approvals = {}            # בקשות "לקבל את הקובץ?" שמחכות לתשובה
+        self._approvals_lock = threading.Lock()
+        self._approved_once = set()     # שליחות שאושרו פעם אחת, כדי לא לשאול שוב אחרי ניתוק
         self._drops = {}
         self._drops_lock = threading.Lock()
         self.drop_server = DropServer(self.receive_drop)
@@ -130,6 +138,8 @@ class ChatApp:
         self.sock.transfers.sink = lambda snapshot: ui.update_transfer(snapshot)
         self.web_share.transfers = self.sock.transfers
         self.sock.set_authorize_callback(self.authorize_incoming)
+        self.sock.approve_callback = self.approve_incoming
+        self.sock.secure_callback = self.secure_incoming
         self.discovery = None
 
         if start_services:
@@ -140,6 +150,7 @@ class ChatApp:
             self.save_identity()
             self.discovery = DiscoveryManager(self.my_id, self.my_name, self.on_peer_discovered, chat_port=self.port)
             self.discovery.start()
+            threading.Thread(target=self._online_loop, daemon=True).start()
 
     # ------------------------- הגדרות -------------------------
     def _default_download_dir(self):
@@ -154,7 +165,9 @@ class ChatApp:
             "theme": "dark",
             "hotspot_ssid": "",
             "hotspot_key": "",
-            "delete_unsaved_on_close": True,
+            "delete_unsaved_on_close": True,   # בסגירה: לשאול מה לעשות עם קבצים שלא נשמרו
+            "auto_save": False,
+            "ask_before_receive": True,
         }
 
     def _load_settings(self):
@@ -288,8 +301,30 @@ class ChatApp:
 
     # ------------------------- דחיפה לממשק -------------------------
     def _push_contacts(self):
-        self.contacts = self.db.get_contacts()
+        self.contacts = self._contacts_for_ui()
         ui.update_contacts_from_backend(self.contacts)
+
+    def _contacts_for_ui(self):
+        contacts = self.db.get_contacts()
+        for contact in contacts:
+            contact["online"] = self._is_online(contact)
+            contact["encrypted"] = 'enc1' in self._caps_of(contact["id"], contact)
+        return sorted(contacts, key=lambda c: not c["online"])      # המחוברים ראשונים
+
+    def _is_online(self, contact):
+        seen, ip = self._last_seen.get(contact["id"], (0, None))
+        return ip == contact["ip"] and time.monotonic() - seen < ONLINE_SECONDS
+
+    def _online_loop(self):
+        while not self._closed:
+            time.sleep(1)
+            try:
+                online = {c["id"] for c in self.db.get_contacts() if self._is_online(c)}
+                if online != self._online:
+                    self._online = online
+                    self._push_contacts()
+            except Exception as exc:
+                print(f"[Online] {exc}")
 
     def _push_status(self, status, kind):
         ui.update_network_status(status, kind)
@@ -337,7 +372,84 @@ class ChatApp:
     def authorize_incoming(self, header, sender_ip):
         """נקרא מה-socket לפני קבלת תוכן. מחזיר False כדי לדחות את ההודעה."""
         with self._auth_lock:
-            return self._authorize_locked(header, sender_ip)
+            ok = self._authorize_locked(header, sender_ip)
+            if ok:
+                self._learn_caps(header)
+            return ok
+
+    def _learn_caps(self, header):
+        """יכולות שהגיעו בהודעה מאומתת נשמרות לתמיד, כך ששידור מזויף לא יכול לבטל את ההצפנה."""
+        sender_id = header.get("sender_id")
+        caps = header.get("caps") if isinstance(header.get("caps"), str) else ''
+        contact = self.db.get_contact(sender_id)
+        if contact and ("auth" in header or "pair_secret" in header) and contact["caps"] != caps[:200]:
+            self.db.set_contact_caps(sender_id, caps[:200])
+        if caps:
+            self._peer_caps[sender_id] = caps[:200]
+        else:
+            self._peer_caps.pop(sender_id, None)
+
+    def _caps_of(self, peer_id, contact=None):
+        contact = contact or self.db.get_contact(peer_id, include_secret=False)
+        known = set(filter(None, ((contact or {}).get("caps") or '').split(',')))
+        return ','.join(sorted(known | set(filter(None, self._peer_caps.get(peer_id, '').split(',')))))
+
+    def secure_incoming(self, header, sender_ip):
+        """לחיצת יד של ערוץ מוצפן. מחזיר (מותר, הסוד לחתימת התשובה)."""
+        with self._auth_lock:
+            sender_id = header.get("sender_id")
+            if not isinstance(sender_id, str) or not sender_id or sender_id == self.my_id:
+                return False, None
+            if header.get("recipient_id") not in (None, self.my_id):
+                return False, None
+            if "auth" not in header:
+                return True, None       # היכרות ראשונה; ההודעה שבתוך הערוץ עדיין עוברת אימות מלא
+            contact = self.db.get_contact(sender_id)
+            if contact and verify_mac(contact.get("secret"), header):
+                return True, contact["secret"]
+            if contact and contact.get("secret"):
+                self._reject(contact, sender_ip)
+            return False, None
+
+    # ------------------------- אישור לפני קבלה -------------------------
+    def approve_incoming(self, header, sender_ip):
+        """קובץ ממחשב לא מוכר ממתין לאישור המשתמש. בלי תשובה תוך דקה הוא נדחה."""
+        if not self.settings.get("ask_before_receive", True):
+            return True
+        sender_id = header.get("sender_id")
+        contact = self.db.get_contact(sender_id)
+        if contact and contact["trusted"]:
+            return True
+        delivery = (sender_id, header.get("xfer"))
+        if header.get("xfer") and delivery in self._approved_once:
+            return True
+        name = header.get("folder_name") or header.get("filename") or "קובץ"
+        request = {"id": uuid.uuid4().hex, "sender": (contact or {}).get("name") or str(header.get("sender_name") or sender_ip)[:60],
+                   "ip": sender_ip, "name": sanitize_filename(str(name), "קובץ"), "size": header.get("size"),
+                   "folder": header.get("type") == 'folder', "seconds": APPROVAL_TIMEOUT}
+        answered = threading.Event()
+        with self._approvals_lock:
+            self._approvals[request["id"]] = entry = {"event": answered, "answer": "reject"}
+        ui.ask_receive(request)
+        answered.wait(APPROVAL_TIMEOUT)
+        with self._approvals_lock:
+            self._approvals.pop(request["id"], None)
+        ui.close_receive_question(request["id"])
+        if entry["answer"] == "once":
+            self._approved_once.add(delivery)
+        if entry["answer"] == "always":
+            if not contact:
+                self.db.add_or_update_contact(sender_id, request["sender"], sender_ip, header.get("port"))
+            self.db.set_contact_trusted(sender_id)
+        return entry["answer"] in ("always", "once")
+
+    def answer_receive(self, request_id, answer):
+        with self._approvals_lock:
+            entry = self._approvals.get(request_id)
+            if entry:
+                entry["answer"] = answer
+                entry["event"].set()
+        return bool(entry)
 
     def _authorize_locked(self, header, sender_ip):
         msg_type = header.get("type")
@@ -413,7 +525,7 @@ class ChatApp:
             self._peer_proto[peer_id] = max(self._peer_proto.get(peer_id, 1), PROTOCOL_VERSION)
 
     def _supports_hello(self, peer_id):
-        return self._peer_proto.get(peer_id, 1) >= 2
+        return self._peer_proto.get(peer_id, 1) >= 2 or bool(self._caps_of(peer_id))
 
     def _is_legacy_android(self, contact_id):
         """האפליקציה הנוכחית לאנדרואיד לא מבינה תיקיות/פינג (מציגה/קורסת) — שולחים לה חלופה."""
@@ -433,7 +545,7 @@ class ChatApp:
             self._push_contacts()
             ui.show_notification("אבטחה אופסה", "ההיכרות עם המחשב תתבצע מחדש בפעם הבאה שהוא יתחבר")
             self._send_hello(contact_id, want_reply=True, force=True)
-        return self.db.get_contacts()
+        return self._contacts_for_ui()
 
     def _send_hello(self, contact_id, want_reply, ip=None, port=None, force=False):
         """הודעת היכרות/אימות שקטה (ללא חלון קופץ). רצה ברקע, עם הגבלת קצב."""
@@ -456,7 +568,8 @@ class ChatApp:
         def worker():
             payload = json.dumps({"want_reply": bool(want_reply)})
             self.sock.send_data(target_ip, 'hello', payload, self.my_id, self.my_name, port=target_port,
-                                auth=self._auth_for(contact_id), extra=self._extra_for(contact_id))
+                                auth=self._auth_for(contact_id), extra=self._extra_for(contact_id),
+                                peer_caps=self._caps_of(contact_id))
         threading.Thread(target=worker, daemon=True).start()
 
     # ------------------------- הודעות נכנסות -------------------------
@@ -499,6 +612,10 @@ class ChatApp:
         # קבצים/תיקיות נכנסים נכנסים ל-staging ומסומנים כלא-שמורים עד שהמשתמש יבחר לשמור
         if msg_type in ('file', 'folder') and message_id:
             self.db.track_received_file(message_id, content)
+            if self.settings.get("auto_save"):
+                error = self._store_received(self.db.get_received_file(message_id))[1]
+                if error:
+                    ui.show_notification("השמירה האוטומטית נכשלה", error)
         self._push_contacts()
 
         if self.current_chat_id == sender_id:
@@ -526,7 +643,7 @@ class ChatApp:
                 except Exception:
                     pass
 
-    def on_peer_discovered(self, peer_id, peer_name, peer_ip, peer_port=None, proto=None, platform=None):
+    def on_peer_discovered(self, peer_id, peer_name, peer_ip, peer_port=None, proto=None, platform=None, caps=''):
         """
         נקרא מה-broadcast (או מבקשת discover). מידע זה לא מאומת — כל אחד יכול לשדר
         כל id. לכן כתובת של איש קשר מאומת לא משתנה מכאן; במקום זה שולחים לכתובת
@@ -543,6 +660,9 @@ class ChatApp:
                 self._peer_proto.setdefault(peer_id, 1)
         if platform:
             self._peer_platform[peer_id] = platform
+        if caps:
+            self._peer_caps[peer_id] = caps[:200]
+        self._last_seen[peer_id] = (time.monotonic(), peer_ip)
 
         contact = self.db.get_contact(peer_id)
         if not contact:
@@ -585,7 +705,7 @@ class ChatApp:
         return True
 
     def get_contacts(self):
-        return self.db.get_contacts()
+        return self._contacts_for_ui()
 
     def get_my_name(self):
         return self.my_name
@@ -624,17 +744,18 @@ class ChatApp:
 
     def add_contact(self, name, ip):
         if not name or not ip:
-            return self.db.get_contacts()
+            return self._contacts_for_ui()
         self.db.add_or_update_contact(f"manual_{ip}", name, ip, port=None)
+        self.db.set_contact_trusted(f"manual_{ip}")
         self._push_contacts()
-        return self.db.get_contacts()
+        return self._contacts_for_ui()
 
     def rename_contact(self, contact_id, new_name):
         if not contact_id or not new_name:
-            return self.db.get_contacts()
+            return self._contacts_for_ui()
         self.db.update_contact_name(contact_id, new_name.strip())
         self._push_contacts()
-        return self.db.get_contacts()
+        return self._contacts_for_ui()
 
     def _current_target(self):
         """מחזיר (ip, port) של השיחה הנוכחית, או None עם הודעת שגיאה."""
@@ -683,7 +804,7 @@ class ChatApp:
         return folder_path
 
     # --- גרירת קבצים מהממשק (ראה drop_server.py) ---
-    def drop_begin(self, contact_id, kind, name, total=0):
+    def drop_begin(self, contact_id, kind, name, total=0, modified=0):
         """פותח העברה של קובץ/תיקייה שנגררו. מחזיר {id, url} או None."""
         if kind not in ('file', 'folder') or not contact_id:
             return None
@@ -697,7 +818,8 @@ class ChatApp:
             return None
         safe_name = sanitize_filename(name, 'folder' if kind == 'folder' else 'file')
         session_id = uuid.uuid4().hex
-        session = {"contact_id": contact_id, "kind": kind, "name": safe_name, "dir": None, "root": None}
+        session = {"contact_id": contact_id, "kind": kind, "name": safe_name, "dir": None, "root": None,
+                   "fid": fingerprint(safe_name, total, modified) if modified else None}
         if kind == 'folder':
             session["dir"] = os.path.join(self.drop_dir, session_id)
             session["root"] = os.path.join(session["dir"], safe_name)
@@ -722,7 +844,7 @@ class ChatApp:
         if session["kind"] == 'file':
             contact = self._find_contact(contact_id=session["contact_id"])
             job = self._enqueue_transfer(session["contact_id"], contact['ip'] if contact else None, 'file',
-                                         session["name"], source=ReaderSource(reader, size),
+                                         session["name"], source=ReaderSource(reader, size, session["fid"]),
                                          transfer=session["transfer"])
             job.finished.wait()
             return job.ok
@@ -783,7 +905,8 @@ class ChatApp:
             else:
                 msg_type, body = 'link', '__CHAT_PING_REQ__'
             ok = self.sock.send_data(target[0], msg_type, body, self.my_id, self.my_name, port=target[1],
-                                     auth=self._auth_for(contact_id), extra=self._extra_for(contact_id))
+                                     auth=self._auth_for(contact_id), extra=self._extra_for(contact_id),
+                                     peer_caps=self._caps_of(contact_id))
             if not ok:
                 self._notify_send_failure()
         threading.Thread(target=worker, daemon=True).start()
@@ -829,6 +952,7 @@ class ChatApp:
             "ssid": info.get("ssid"),
             "key": info.get("key"),
             "proto": PROTOCOL_VERSION,
+            "caps": CAPS,
         }
         # JSON דחוס (בלי רווחים) => ברקוד קטן יותר וקל יותר לסריקה
         qr_text = QR_PREFIX + json.dumps(payload, ensure_ascii=False, separators=(',', ':'))
@@ -878,11 +1002,14 @@ class ChatApp:
 
         if isinstance(data.get("proto"), int) and data["proto"] >= 2:
             self._mark_modern(peer_id)
+        if isinstance(data.get("caps"), str):
+            self._peer_caps[peer_id] = data["caps"][:200]
         if isinstance(data.get("platform"), str):
             self._peer_platform[peer_id] = data["platform"]
         if peer_id and peer_ip and peer_id != self.my_id:
             # QR נסרק פיזית מהמסך של המחשב השני — זה מקור אמין לכתובת שלו
             self.db.add_or_update_contact(peer_id, peer_name, peer_ip, port=peer_port)
+            self.db.set_contact_trusted(peer_id)
             self._push_contacts()
             ui.show_notification("נוסף איש קשר", f"'{peer_name}' נוסף מהברקוד")
             # היכרות אחרי שהחיבור לרשת הספיק לעלות
@@ -975,30 +1102,28 @@ class ChatApp:
         if record["saved"]:
             ui.show_notification("כבר נשמר", "הקובץ כבר נשמר")
             return True
-
-        temp_path = record["temp_path"]
-        if not temp_path or not os.path.exists(temp_path):
-            ui.show_notification("שגיאה", "הקובץ המקורי לא נמצא")
+        dest, error = ui.run_blocking(self._store_received, record)     # בין כוננים זו העתקה מלאה
+        if error:
+            ui.show_notification("שגיאה", error)
             return False
-
-        download_dir = self.settings.get("download_dir") or self._default_download_dir()
-        try:
-            os.makedirs(download_dir, exist_ok=True)
-        except Exception as exc:
-            ui.show_notification("שגיאה", f"לא ניתן ליצור את תיקיית השמירה: {exc}")
-            return False
-
-        dest = unique_path(download_dir, os.path.basename(os.path.normpath(temp_path)))
-        try:
-            ui.run_blocking(shutil.move, long_path(temp_path), long_path(dest))   # בין כוננים זו העתקה מלאה
-        except Exception as exc:
-            ui.show_notification("שגיאה", f"שמירה נכשלה: {exc}")
-            return False
-
-        self.db.mark_received_file_saved(message_id, dest)
         self._push_chat()
         ui.show_notification("נשמר", f"הקובץ נשמר אל: {dest}")
         return True
+
+    def _store_received(self, record):
+        """מחזיר (הנתיב החדש, None) או (None, הודעת שגיאה)."""
+        temp_path = record["temp_path"]
+        if not temp_path or not os.path.exists(long_path(temp_path)):
+            return None, "הקובץ המקורי לא נמצא"
+        download_dir = self.settings.get("download_dir") or self._default_download_dir()
+        try:
+            os.makedirs(download_dir, exist_ok=True)
+            dest = unique_path(download_dir, os.path.basename(os.path.normpath(temp_path)))
+            shutil.move(long_path(temp_path), long_path(dest))
+        except Exception as exc:
+            return None, f"שמירה נכשלה: {exc}"
+        self.db.mark_received_file_saved(record["message_id"], dest)
+        return dest, None
 
     @staticmethod
     def _unique_dest(directory, name):
@@ -1099,7 +1224,7 @@ class ChatApp:
         try:
             if os.name == 'nt':
                 import ctypes
-                MB_YESNO, MB_ICONWARNING, MB_DEFBUTTON2, MB_TOPMOST, MB_RTLREADING = 0x4, 0x30, 0x100, 0x40000, 0x2000
+                MB_YESNO, MB_ICONWARNING, MB_DEFBUTTON2, MB_TOPMOST, MB_RTLREADING = 0x4, 0x30, 0x100, 0x40000, 0x100000
                 flags = MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST | MB_RTLREADING
                 return ctypes.windll.user32.MessageBoxW(None, message, "אזהרת אבטחה", flags) == 6
             if messagebox:
@@ -1214,6 +1339,42 @@ class ChatApp:
         finally:
             self._remove_temp(cleanup_path)
 
+    def _send_with_retries(self, target_id, target_ip, wire_type, content, metadata, transfer, source):
+        """
+        שולח, ואם החיבור נקטע באמצע מנסה שוב וממשיך מאותה נקודה. הספירה מתאפסת בכל פעם
+        שההעברה התקדמה, כך שגם רשת שנופלת הרבה פעמים מסיימת בסוף.
+        """
+        attempt, best, started = 0, 0, False
+        while True:
+            ip = self._resolve_contact_ip(target_id, target_ip)     # הכתובת אולי השתנתה בינתיים
+            caps = self._caps_of(target_id)
+            ok = self.sock.send_data(ip, wire_type, content, self.my_id, self.my_name, metadata=metadata,
+                                     port=self._resolve_contact_port(target_id, ip),
+                                     auth=self._auth_for(target_id), extra=self._extra_for(target_id),
+                                     transfer=transfer, source=source, expect_ack=self._supports_hello(target_id),
+                                     peer_caps=caps, finish=False)
+            error = self.sock.last_send_error
+            if transfer is None:
+                return ok
+            started = started or transfer.done > 0
+            if transfer.done > best:
+                attempt, best = 0, transfer.done
+            can_retry = (not ok and started and error in ('io', 'connect') and 'resume1' in caps
+                         and source is not None and source.replayable and attempt < len(RETRY_DELAYS))
+            if not can_retry or self._closed:
+                transfer.finish(ok, SEND_ERRORS.get(error, 'השליחה נכשלה'))
+                return ok
+            try:
+                transfer.set_state('retrying')
+                deadline = time.monotonic() + RETRY_DELAYS[attempt]
+                while time.monotonic() < deadline:
+                    transfer.check()
+                    time.sleep(0.1)
+            except TransferCancelled:
+                transfer.finish(False)
+                return False
+            attempt += 1
+
     def _send_and_save_inner(self, target_id, target_ip, msg_type, content, temporary, transfer, source):
         # הכתובת אולי השתנתה בזמן שההעברה חיכתה בתור
         target_ip = self._resolve_contact_ip(target_id, target_ip)
@@ -1237,10 +1398,10 @@ class ChatApp:
                     # האפליקציה הישנה לאנדרואיד מטפלת בכל סוג שאינו 'file' כטקסט
                     wire_type, metadata = 'file', {'filename': f"{name}.zip"}
 
-        ok = self.sock.send_data(target_ip, wire_type, content, self.my_id, self.my_name, metadata=metadata,
-                                 port=self._resolve_contact_port(target_id, target_ip),
-                                 auth=self._auth_for(target_id), extra=self._extra_for(target_id),
-                                 transfer=transfer, source=source, expect_ack=self._supports_hello(target_id))
+        if source is None and msg_type in ('file', 'folder') and os.path.isfile(content):
+            source = FileSource(content)
+        self.db.set_contact_trusted(target_id)      # מי ששולחים אליו הוא מוכר
+        ok = self._send_with_retries(target_id, target_ip, wire_type, content, metadata, transfer, source)
         if ok:
             # לקבצים שנגררו לא נשמר עותק בצד השולח, לכן נשמר רק השם בהיסטוריה
             stored = os.path.basename(os.path.normpath(content)) if temporary else content
@@ -1270,26 +1431,55 @@ class ChatApp:
             pass
 
     def _cleanup_unsaved_files(self):
-        """מוחק קבצים/תיקיות שהתקבלו ולא נשמרו — נקרא בסגירת התוכנה."""
+        """בסגירה: שואל מה לעשות עם קבצים שהתקבלו ולא נשמרו. בלי תשובה ברורה לא מוחקים כלום."""
         if not self.settings.get("delete_unsaved_on_close", True):
             return
-        try:
-            for record in self.db.get_unsaved_files():
-                self._remove_temp(record.get("temp_path"))
+        records = []
+        for record in self.db.get_unsaved_files():
+            if os.path.exists(long_path(record["temp_path"])):
+                records.append(record)
+            else:
                 self.db.delete_received_file_record(record["message_id"])
+        if not records:
+            return
+        answer = self._ask_unsaved([os.path.basename(r["temp_path"]) for r in records])
+        for record in records:
+            if answer == 'save':
+                error = self._store_received(record)[1]
+                if error:
+                    print(f"[Cleanup] {error}")
+            elif answer == 'delete':
+                self._remove_temp(record["temp_path"])
+                self.db.delete_received_file_record(record["message_id"])
+
+    @staticmethod
+    def _ask_unsaved(names):
+        """מחזיר 'save', 'delete' או None (להשאיר לפעם הבאה)."""
+        shown = '\n'.join(f"• {name}" for name in names[:8]) + (f"\nועוד {len(names) - 8}" if len(names) > 8 else '')
+        message = (f"קבצים שהתקבלו ועוד לא נשמרו ({len(names)}):\n\n{shown}\n\n"
+                   "לשמור אותם בתיקיית ההורדות?\n\nכן: לשמור\nלא: למחוק אותם\nביטול: להשאיר לפעם הבאה")
+        try:
+            if os.name == 'nt':
+                import ctypes
+                MB_YESNOCANCEL, MB_ICONQUESTION, MB_TOPMOST, MB_RTLREADING, MB_RIGHT = 0x3, 0x20, 0x40000, 0x100000, 0x80000
+                flags = MB_YESNOCANCEL | MB_ICONQUESTION | MB_TOPMOST | MB_RTLREADING | MB_RIGHT
+                reply = ctypes.windll.user32.MessageBoxW(None, message, "YeshivaConnect", flags)
+                return {6: 'save', 7: 'delete'}.get(reply)
         except Exception as exc:
-            print(f"[Cleanup] error: {exc}")
+            print(f"[Close] {exc}")
+        return None
 
     def on_close(self):
         if self._closed:
             return
         self._closed = True
         steps = [
+            self.sock.stop_server,
+            self.sock.suspend_receiving,
             self._cleanup_unsaved_files,
             self.web_share.stop,
             self.drop_server.stop,
             lambda: self.discovery and self.discovery.stop(),
-            self.sock.stop_server,
             lambda: shutil.rmtree(self.drop_dir, ignore_errors=True),
         ]
         for step in steps:
@@ -1369,7 +1559,7 @@ def run(app, port=None, mode=None):
     for func in (
         app.on_page_ready, app.get_contacts, app.get_my_name, app.select_contact, app.add_contact,
         app.rename_contact, app.reset_contact_security, app.send_text, app.trigger_file_dialog,
-        app.trigger_folder_dialog, app.drop_begin, app.drop_finish, app.drop_abort, app.cancel_transfer,
+        app.trigger_folder_dialog, app.drop_begin, app.drop_finish, app.drop_abort, app.cancel_transfer, app.answer_receive,
         app.send_ping, app.start_network, app.change_my_name, app.scan_hotspot_devices, app.open_link,
         app.open_file, app.open_folder, app.get_settings, app.set_settings, app.choose_download_dir,
         app.set_my_name, app.get_hotspot_info, app.connect_from_qr, app.save_received_file,

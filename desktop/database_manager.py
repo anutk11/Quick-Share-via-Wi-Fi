@@ -40,6 +40,13 @@ class DatabaseManager:
                 if 'confirmed' not in columns:
                     cursor.execute("ALTER TABLE contacts ADD COLUMN confirmed INTEGER DEFAULT 0")
 
+                if 'caps' not in columns:
+                    cursor.execute("ALTER TABLE contacts ADD COLUMN caps TEXT DEFAULT ''")
+                # trusted: מותר לקבל ממנו קבצים בלי לשאול. מי שכבר היה ברשימה לפני השדרוג נחשב מוכר
+                if 'trusted' not in columns:
+                    cursor.execute("ALTER TABLE contacts ADD COLUMN trusted INTEGER DEFAULT 0")
+                    cursor.execute("UPDATE contacts SET trusted = 1")
+
                 cursor.execute('''
                     CREATE TABLE IF NOT EXISTS messages (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -67,13 +74,14 @@ class DatabaseManager:
     @staticmethod
     def _row_to_contact(row, include_secret=False):
         contact = {"id": row[0], "name": row[1], "ip": row[2], "port": row[3],
-                   "paired": bool(row[4]), "confirmed": bool(row[6])}
+                   "paired": bool(row[4]), "confirmed": bool(row[6]),
+                   "caps": row[7] or '', "trusted": bool(row[8])}
         if include_secret:
             contact["secret"] = row[4]
             contact["secret_owner"] = row[5]
         return contact
 
-    _CONTACT_COLS = "id, name, last_ip, port, secret, secret_owner, confirmed"
+    _CONTACT_COLS = "id, name, last_ip, port, secret, secret_owner, confirmed, caps, trusted"
 
     def add_or_update_contact(self, contact_id: str, name: str, ip_address: str, port: int | None = None):
         """
@@ -130,6 +138,8 @@ class DatabaseManager:
                     if not new[4] and old[4]:
                         cur.execute('UPDATE contacts SET secret = ?, secret_owner = ?, confirmed = ? WHERE id = ?',
                                     (old[4], old[5], old[6], new_id))
+                    if old[8]:
+                        cur.execute('UPDATE contacts SET trusted = 1 WHERE id = ?', (new_id,))
                     cur.execute('DELETE FROM contacts WHERE id = ?', (old_id,))
         finally:
             conn.close()
@@ -148,6 +158,20 @@ class DatabaseManager:
             with conn:
                 conn.execute('UPDATE contacts SET secret = ?, secret_owner = ?, confirmed = ? WHERE id = ?',
                              (secret, owner, 1 if confirmed else 0, contact_id))
+        finally:
+            conn.close()
+
+    def set_contact_caps(self, contact_id: str, caps: str):
+        self._set_field(contact_id, 'caps', caps)
+
+    def set_contact_trusted(self, contact_id: str, trusted: bool = True):
+        self._set_field(contact_id, 'trusted', 1 if trusted else 0)
+
+    def _set_field(self, contact_id, column, value):
+        conn = self._connect()
+        try:
+            with conn:
+                conn.execute(f'UPDATE contacts SET {column} = ? WHERE id = ?', (value, contact_id))
         finally:
             conn.close()
 

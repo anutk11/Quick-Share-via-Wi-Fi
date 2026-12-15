@@ -5,6 +5,7 @@
 נוסף בדיסק. הנתונים נארזים ב-DEFLATE ללא כיווץ ("stored blocks"), ולכן אפשר לחשב את
 הגודל הסופי מראש. (לא ZIP_STORED: ה-ZipInputStream של אנדרואיד לא קורא STORED בזרימה.)
 """
+import hashlib
 import os
 import stat
 import struct
@@ -35,20 +36,27 @@ def long_path(path):
     return '\\\\?\\' + path
 
 
+def fingerprint(*parts):
+    """מזהה תוכן להמשך העברה: אם שם, גודל או תאריך השתנו, מתחילים מחדש."""
+    return hashlib.sha256('\0'.join(str(p) for p in parts).encode('utf-8', 'replace')).hexdigest()
+
+
 class FileSource:
     skipped = ()
+    replayable = True
 
     def __init__(self, path, offset=0, length=None):
         self.path = long_path(path)
-        full = os.path.getsize(self.path)
+        info = os.stat(self.path)
+        full = info.st_size
+        self.fid = fingerprint(os.path.basename(path), full, info.st_mtime_ns)
         self.offset = offset
         self.size = full - offset if length is None else length
 
-    def chunks(self):
-        left = self.size
+    def chunks(self, skip=0):
+        left = self.size - skip
         with open(self.path, 'rb') as f:
-            if self.offset:
-                f.seek(self.offset)
+            f.seek(self.offset + skip)
             while left > 0:
                 data = f.read(min(CHUNK, left))
                 if not data:
@@ -60,12 +68,17 @@ class FileSource:
 class ReaderSource:
     """זרם בגודל ידוע (קובץ שנגרר לחלון ומגיע ישירות מהדפדפן)."""
     skipped = ()
+    replayable = False      # הזרם נקרא פעם אחת; גרירה חוזרת של אותו קובץ כן תמשיך מאותה נקודה
 
-    def __init__(self, reader, size):
+    def __init__(self, reader, size, fid=None):
         self.reader = reader
         self.size = size
+        self.fid = fid
 
-    def chunks(self):
+    def chunks(self, skip=0):
+        return drop_first(self._all(), skip)
+
+    def _all(self):
         left = self.size
         while left > 0:
             data = self.reader.read(min(CHUNK, left))
@@ -76,12 +89,13 @@ class ReaderSource:
 
 
 class _Entry:
-    __slots__ = ('path', 'name', 'size', 'dos_time', 'is_dir', 'crc', 'offset')
+    __slots__ = ('path', 'name', 'size', 'dos_time', 'mtime', 'is_dir', 'crc', 'offset')
 
     def __init__(self, path, name, size, mtime, is_dir):
         self.path, self.size, self.is_dir = path, size, is_dir
         self.name = name.encode('utf-8', 'replace')
         self.dos_time = _dos_time(mtime)
+        self.mtime = mtime
         self.crc = 0
         self.offset = 0
 
@@ -114,6 +128,8 @@ class FolderSource:
     ב-skipped, במקום להכשיל את כל התיקייה.
     """
 
+    replayable = True
+
     def __init__(self, folder, root_name=None, on_scan=None):
         folder = os.path.abspath(folder)
         self.root_name = root_name or os.path.basename(os.path.normpath(folder)) or 'folder'
@@ -121,6 +137,7 @@ class FolderSource:
         self._entries = []
         self._scan(long_path(folder), on_scan)
         self.size = self._layout()
+        self.fid = fingerprint(self.size, *(f'{e.name}{e.size}{e.mtime}' for e in self._entries))
 
     @property
     def file_count(self):
@@ -196,7 +213,11 @@ class FolderSource:
                            min(length, _MAX32), min(start, _MAX32), 0)
         return bytes(out)
 
-    def chunks(self):
+    def chunks(self, skip=0):
+        # גם בהמשך העברה הכול נוצר מההתחלה (צריך את ה-CRC), אבל מה שכבר הגיע לא נשלח שוב
+        return drop_first(self._all(), skip)
+
+    def _all(self):
         for e in self._entries:
             yield self._local_header(e)
             if e.is_dir:
@@ -245,6 +266,15 @@ def _mtime(path):
         return os.stat(path).st_mtime
     except OSError:
         return 0
+
+
+def drop_first(chunks, count):
+    for data in chunks:
+        if count >= len(data):
+            count -= len(data)
+            continue
+        yield data[count:] if count else data
+        count = 0
 
 
 def coalesce(chunks, minimum=64 * 1024):

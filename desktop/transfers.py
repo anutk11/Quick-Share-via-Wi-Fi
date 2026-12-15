@@ -7,7 +7,8 @@ from collections import deque
 EMIT_INTERVAL = 0.25      # לכל היותר ארבעה עדכונים בשנייה לכל העברה
 SPEED_WINDOW = 4.0        # המהירות מחושבת על השניות האחרונות
 
-ACTIVE_STATES = ('queued', 'preparing', 'connecting', 'sending', 'receiving', 'finishing')
+ACTIVE_STATES = ('queued', 'preparing', 'connecting', 'waiting', 'sending', 'receiving', 'finishing',
+                 'retrying')
 
 
 class TransferCancelled(Exception):
@@ -15,8 +16,8 @@ class TransferCancelled(Exception):
 
 
 class Transfer:
-    def __init__(self, registry, direction, name='', peer='', total=0, state='queued'):
-        self.id = uuid.uuid4().hex
+    def __init__(self, registry, direction, name='', peer='', total=0, state='queued', transfer_id=None):
+        self.id = transfer_id or uuid.uuid4().hex
         self.direction = direction      # 'send' | 'receive'
         self.name = name
         self.peer = peer
@@ -46,6 +47,12 @@ class Transfer:
         self.check()
         self.done += count
         self._emit()
+
+    def jump(self, done):
+        """המשך מנקודה קיימת. הדילוג לא נחשב במהירות."""
+        self.done = done
+        self._samples.clear()
+        self._emit(force=True)
 
     def check(self):
         if self.cancelled:
@@ -113,8 +120,8 @@ class TransferRegistry:
         self._active = {}
         self._lock = threading.Lock()
 
-    def create(self, direction, name='', peer='', total=0, state='queued'):
-        transfer = Transfer(self, direction, name, peer, total, state)
+    def create(self, direction, name='', peer='', total=0, state='queued', transfer_id=None):
+        transfer = Transfer(self, direction, name, peer, total, state, transfer_id)
         with self._lock:
             self._active[transfer.id] = transfer
         transfer._emit(force=True)

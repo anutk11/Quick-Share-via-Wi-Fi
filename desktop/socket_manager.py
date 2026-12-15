@@ -11,7 +11,9 @@ import threading
 import time
 import uuid
 import zipfile
+from collections import deque
 
+from secure import KeyExchange, SecureConn
 from sources import CHUNK, FileSource, FolderSource, SourceChanged, coalesce, long_path
 from transfers import TransferCancelled, TransferRegistry
 
@@ -27,18 +29,25 @@ ACK_OK = b'\x01'
 # הקודמת של התוכנה, והאפליקציה הנוכחית לאנדרואיד) מקבלים רק הודעות רגילות,
 # כי כל סוג לא מוכר מוצג אצלם כטקסט בצ'אט.
 PROTOCOL_VERSION = 2
+# יכולות נוספות, כמחרוזת (החתימה באנדרואיד לא תומכת ברשימות). משתמשים בהן רק מול מי שהודיע עליהן.
+CAPS = "enc1,resume1"
+SECURE_READY = b'\x02'      # תשובה ללחיצת יד מוצפנת, ואחריה אורך + JSON
+BODY_READY = b'\x03'        # המקבל מוכן לגוף הקובץ, ואחריו 8 בתים: מאיזה מקום להמשיך
+RESUME_KEEP_SECONDS = 24 * 3600
 ACK_REJECTED = b'\x00'
 # אחרי בית הדחייה נשלח בית נוסף עם הסיבה. גרסאות קודמות קוראות רק את הראשון ומתעלמות ממנו.
-REJECT_REASONS = {b'A': 'auth', b'S': 'space', b'L': 'too_large', b'W': 'save_failed', b'C': 'peer_cancelled'}
+REJECT_REASONS = {b'A': 'auth', b'S': 'space', b'L': 'too_large', b'W': 'save_failed', b'C': 'peer_cancelled',
+                  b'D': 'declined'}
 _REASON_CODES = {v: k for k, v in REJECT_REASONS.items()}
 
 SEND_ERRORS = {
     'connect': 'לא ניתן להתחבר למחשב השני. ודא שהתוכנה פתוחה אצלו ושאתם באותה רשת',
-    'io': 'החיבור נקטע באמצע',
+    'io': 'החיבור נקטע. שלח שוב את אותו קובץ כדי להמשיך מהמקום שבו נעצר',
     'missing': 'הקובץ לא נמצא',
     'too_large': 'הקובץ גדול מהמותר (במחשב השני אולי מותקנת גרסה ישנה שמוגבלת ל-5GB)',
     'space': 'אין מספיק מקום פנוי בדיסק של המחשב השני',
     'save_failed': 'המחשב השני לא הצליח לשמור את הקובץ',
+    'declined': 'הצד השני לא אישר לקבל את הקובץ',
     'peer_cancelled': 'ההעברה בוטלה בצד השני',
     'source_changed': 'הקובץ השתנה או נסגר בזמן השליחה. נסה שוב',
     'auth': "המחשב השני סירב לקבל. ייתכן שזה מחשב אחר שקיבל את הכתובת, או שאחד הצדדים הותקן מחדש ('אפס אבטחה')",
@@ -47,7 +56,9 @@ SEND_ERRORS = {
 }
 
 CONNECT_TIMEOUT = 8         # רשת חלשה או טלפון במצב שינה עונים לפעמים רק אחרי כמה שניות
+APPROVAL_TIMEOUT = 60       # זמן ההמתנה לתשובת המשתמש "לקבל את הקובץ?" (חייב להיות קטן מ-STALL_TIMEOUT)
 STALL_TIMEOUT = 120         # אין תנועה בכלל פרק זמן כזה => ההעברה נקטעה
+RESUMABLE_STALL_TIMEOUT = 25    # כשאפשר להמשיך מאותה נקודה, עדיף לזהות ניתוק מהר ולנסות שוב
 FINISH_TIMEOUT = 30 * 60    # המתנה לצד השני שיסיים לחלץ תיקייה גדולה
 
 _INVALID_NAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
@@ -129,6 +140,13 @@ class SocketManager:
         # authorize_callback(header, sender_ip) -> bool. נקרא לפני קבלת גוף הקובץ
         # (ולהודעות טקסט — אחרי קבלת הטקסט ואימות ה-hash שלו). None => הכל מתקבל.
         self.authorize_callback = None
+        # approve_callback(header, sender_ip) -> bool. נשאל אחרי האימות ולפני שמתקבל בית אחד.
+        self.approve_callback = None
+        # secure_callback(header, sender_ip) -> (מותר, הסוד המשותף או None)
+        self.secure_callback = None
+        self._receiving = {}            # מפתח המשך -> חיבור פעיל
+        self._receiving_lock = threading.Lock()
+        self._completed = deque(maxlen=200)     # שליחות שכבר נקלטו במלואן
         self._local = threading.local()    # השגיאה האחרונה נשמרת לכל תהליכון בנפרד
 
         os.makedirs(self.save_dir, exist_ok=True)
@@ -145,16 +163,19 @@ class SocketManager:
         self.authorize_callback = callback_function
 
     def _cleanup_partial_files(self):
-        """מוחק שאריות של העברות שנקטעו (קבצי .part_) מהפעלה קודמת."""
+        """מוחק שאריות: העברות שנקטעו בפתאומיות (.part_), והעברות להמשך שאיש לא חזר אליהן (.resume_)."""
         try:
-            for name in os.listdir(self.save_dir):
-                if name.startswith('.part_'):
-                    try:
-                        os.remove(os.path.join(self.save_dir, name))
-                    except OSError:
-                        pass
+            names = os.listdir(self.save_dir)
         except OSError:
-            pass
+            return
+        for name in names:
+            path = os.path.join(self.save_dir, name)
+            try:
+                old = time.time() - os.path.getmtime(path) > RESUME_KEEP_SECONDS
+                if name.startswith('.part_') or (name.startswith('.resume_') and old):
+                    os.remove(path)
+            except OSError:
+                pass
 
     def start_server(self):
         self.stop_server()
@@ -177,6 +198,16 @@ class SocketManager:
         # ב-Windows הדגל הזה מאפשר לשתי תוכנות לתפוס את אותו פורט, והחיבורים הולכים לאיבוד
         if os.name != 'nt':
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+
+    def suspend_receiving(self, timeout=3):
+        """בסגירת התוכנה: מנתק קבלות פעילות כך שהחלק שכבר הגיע יישמר להמשך."""
+        with self._receiving_lock:
+            active = list(self._receiving.values())
+        for conn in active:
+            self._abort(conn)
+        deadline = time.monotonic() + timeout
+        while self._receiving and time.monotonic() < deadline:
+            time.sleep(0.05)
 
     def stop_server(self):
         self.is_running = False
@@ -234,25 +265,88 @@ class SocketManager:
             print(f"[Socket] authorize error: {exc}")
             return False
 
+    def _read_header(self, conn):
+        raw_header_len = self._recv_exact(conn, 4)
+        if len(raw_header_len) < 4:
+            return None
+        header_len = struct.unpack('>I', raw_header_len)[0]
+        if header_len <= 0 or header_len > MAX_HEADER_BYTES:
+            print(f"[Socket] Rejected header_len={header_len}")
+            return None
+        try:
+            header = json.loads(self._recv_exact(conn, header_len).decode('utf-8'))
+        except (UnicodeDecodeError, ValueError):
+            return None
+        return header if isinstance(header, dict) else None
+
+    @staticmethod
+    def _transcript(hello, answer_public):
+        return _canonical(hello) + b'|' + answer_public.encode()
+
+    def _accept_secure(self, conn, hello, sender_ip):
+        """צד המקבל בלחיצת היד. מחזיר חיבור מוצפן או None."""
+        ok, secret = self.secure_callback(hello, sender_ip) if self.secure_callback else (True, None)
+        if not ok:
+            self._send_ack(conn, False, 'auth')
+            return None
+        exchange = KeyExchange()
+        transcript = self._transcript(hello, exchange.public)
+        try:
+            from_peer, to_peer = exchange.keys(str(hello.get('epk')), transcript, secret)
+        except ValueError:
+            return None
+        answer = {"epk": exchange.public}
+        if secret:
+            answer["auth"] = hmac.new(secret.encode(), transcript, hashlib.sha256).hexdigest()
+        body = json.dumps(answer).encode()
+        conn.sendall(SECURE_READY + struct.pack('>I', len(body)) + body)
+        return SecureConn(conn, to_peer, from_peer)
+
+    def _open_secure(self, sock, sender_id, recipient_id, secret):
+        """צד השולח בלחיצת היד. מחזיר (חיבור מוצפן, None) או (None, סיבת כישלון)."""
+        exchange = KeyExchange()
+        hello = {"type": "secure", "sender_id": sender_id, "recipient_id": recipient_id,
+                 "epk": exchange.public, "nonce": uuid.uuid4().hex}
+        if secret:
+            hello["auth"] = compute_mac(secret, hello)
+        data = json.dumps(hello).encode('utf-8')
+        sock.sendall(struct.pack('>I', len(data)) + data)
+        kind = sock.recv(1)
+        if kind == ACK_REJECTED:
+            return None, REJECT_REASONS.get(sock.recv(1), 'rejected')
+        if kind != SECURE_READY:
+            return None, 'io'
+        answer = self._read_header(sock)
+        if not answer:
+            return None, 'io'
+        transcript = self._transcript(hello, str(answer.get('epk')))
+        if secret:
+            expected = hmac.new(secret.encode(), transcript, hashlib.sha256).hexdigest()
+            if not hmac.compare_digest(str(answer.get('auth')).encode(), expected.encode()):
+                return None, 'auth'
+        try:
+            to_peer, from_peer = exchange.keys(str(answer.get('epk')), transcript, secret)
+        except ValueError:
+            return None, 'io'
+        return SecureConn(sock, to_peer, from_peer), None
+
     def _handle_client(self, conn, addr):
         sender_ip = addr[0]
+        raw = conn
         try:
             conn.settimeout(STALL_TIMEOUT)
-            raw_header_len = self._recv_exact(conn, 4)
-            if len(raw_header_len) < 4:
+            header = self._read_header(conn)
+            if header is None:
                 return
-            header_len = struct.unpack('>I', raw_header_len)[0]
-            if header_len <= 0 or header_len > MAX_HEADER_BYTES:
-                print(f"[Socket] Rejected header_len={header_len} from {sender_ip}")
-                return
-
-            header_bytes = self._recv_exact(conn, header_len)
-            try:
-                header = json.loads(header_bytes.decode('utf-8'))
-            except (UnicodeDecodeError, ValueError):
-                return
-            if not isinstance(header, dict):
-                return
+            if header.get('type') == 'secure':
+                hello = header
+                conn = self._accept_secure(conn, hello, sender_ip)
+                header = self._read_header(conn) if conn else None
+                if header is None:
+                    return
+                if header.get('sender_id') != hello.get('sender_id'):
+                    self._send_ack(conn, False, 'auth')
+                    return
 
             msg_type = header.get('type')
             content_size = header.get('size')
@@ -291,8 +385,10 @@ class SocketManager:
                     print(f"[Socket] Rejected {msg_type} size={content_size} from {sender_ip}")
                     self._send_ack(conn, False, 'too_large')
                     return
+                resume_path = self._resume_path(header, sender_id, content_size)
+                already = os.path.getsize(resume_path) if resume_path and os.path.exists(resume_path) else 0
                 free = _free_disk_bytes(self.save_dir)
-                if free is not None and content_size + DISK_RESERVE_BYTES > free:
+                if free is not None and content_size - already + DISK_RESERVE_BYTES > free:
                     print(f"[Socket] Rejected {msg_type}: not enough disk space")
                     self._send_ack(conn, False, 'space')
                     return
@@ -300,13 +396,25 @@ class SocketManager:
                 if not self._authorized(header, sender_ip):
                     self._send_ack(conn, False, 'auth')
                     return
+                if self.approve_callback and not self.approve_callback(header, sender_ip):
+                    self._send_ack(conn, False, 'declined')
+                    return
 
-                content_for_callback, reason = self._receive_body(conn, header, msg_type, content_size, sender_name)
+                # הקובץ כבר נקלט ורק האישור הלך לאיבוד: מאשרים שוב בלי ליצור עותק כפול
+                receipt = (sender_id, header.get('xfer'))
+                if resume_path and header.get('xfer') and receipt in self._completed:
+                    conn.sendall(BODY_READY + struct.pack('>Q', content_size))
+                    self._send_ack(conn, True)
+                    return
+
+                content_for_callback, reason = self._receive_body(conn, header, msg_type, content_size, sender_name,
+                                                                  resume_path)
                 if content_for_callback is None:
                     self._send_ack(conn, False, reason)
                     return
                 if self.on_receive_callback:
                     self.on_receive_callback(sender_ip, sender_id, sender_name, msg_type, content_for_callback, sender_port)
+                self._completed.append(receipt)
                 self._send_ack(conn, True)
             # סוגים לא מוכרים (מגרסה חדשה יותר) — מתעלמים בשקט
 
@@ -314,14 +422,36 @@ class SocketManager:
             print(f"[Socket] Error: {e}")
         finally:
             try:
-                conn.close()
+                raw.close()
             except OSError:
                 pass
 
-    def _receive_body(self, conn, header, msg_type, content_size, sender_name=''):
+    def _resume_path(self, header, sender_id, size):
+        """הקובץ שבו נשמר החלק שכבר הגיע, אם השולח יודע להמשיך. המפתח כולל את זהות השולח."""
+        fid = header.get('fid')
+        if not isinstance(fid, str) or not fid:
+            return None
+        key = hashlib.sha256(json.dumps([sender_id, fid, size, header.get('type')]).encode()).hexdigest()[:40]
+        return os.path.join(self.save_dir, f".resume_{key}")
+
+    def _claim_resume(self, resume_path, conn):
+        """ניסיון חוזר מגיע לפעמים לפני שהחיבור הקודם הבין שהוא מת; סוגרים אותו ולוקחים את מקומו."""
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            with self._receiving_lock:
+                previous = self._receiving.get(resume_path)
+                if previous is None:
+                    self._receiving[resume_path] = conn
+                    return True
+            self._abort(previous)
+            time.sleep(0.05)
+        return False
+
+    def _receive_body(self, conn, header, msg_type, content_size, sender_name='', resume_path=None):
         """
         מקבל את גוף הקובץ לקובץ זמני (.part_), ורק אם הגיע במלואו — מעביר לשם סופי
         ייחודי (קובץ) או מחלץ לתיקייה ייחודית (תיקייה). מחזיר (נתיב, None) או (None, סיבה).
+        אם החיבור נקטע והשולח יודע להמשיך, מה שהגיע נשמר ב-resume_path.
         """
         part_path = os.path.join(self.save_dir, f".part_{uuid.uuid4().hex}")
         if msg_type == 'file':
@@ -329,13 +459,32 @@ class SocketManager:
         else:
             raw = header.get('folder_name') or os.path.splitext(sanitize_filename(header.get('filename'), 'folder'))[0]
             name = sanitize_filename(raw, f"folder_{int(time.time())}")
-        transfer = self.transfers.create('receive', name, sender_name, content_size, 'receiving')
-        transfer.on_cancel(lambda: conn.shutdown(socket.SHUT_RD))
+        claim = resume_path or part_path
+        if not self._claim_resume(claim, conn):
+            return None, None
+        transfer = None
         try:
-            left = content_size
-            with open(part_path, 'wb') as f:
+            # אותו מזהה בכל ניסיון, כדי שבחלון תישאר שורה אחת
+            row = 'r' + os.path.basename(resume_path)[8:] if resume_path else None
+            transfer = self.transfers.create('receive', name, sender_name, content_size, 'receiving', transfer_id=row)
+            transfer.on_cancel(lambda: conn.shutdown(socket.SHUT_RD))
+            done = 0
+            if resume_path:
+                if os.path.exists(resume_path):
+                    os.replace(resume_path, part_path)
+                    done = os.path.getsize(part_path)
+                    if done > content_size:
+                        os.remove(part_path)
+                        done = 0
+                conn.sendall(BODY_READY + struct.pack('>Q', done))
+                transfer.jump(done)
+            left = content_size - done
+            with open(part_path, 'ab') as f:
                 while left > 0:
-                    chunk = conn.recv(min(CHUNK, left))
+                    try:
+                        chunk = conn.recv(min(CHUNK, left))
+                    except OSError as exc:
+                        raise ConnectionError(str(exc)) from exc
                     if not chunk:
                         transfer.check()
                         raise ConnectionError(f"cut off with {left} bytes left")
@@ -356,9 +505,15 @@ class SocketManager:
             return None, 'peer_cancelled'
         except (ConnectionError, socket.timeout) as exc:
             print(f"[Socket] transfer interrupted: {exc}")
-            transfer.finish(False, 'החיבור נקטע באמצע')
-            return None, None
+            if resume_path and not transfer.cancelled and os.path.exists(part_path):
+                os.replace(part_path, resume_path)
+                transfer.finish(False, 'החיבור נקטע או שהשליחה בוטלה. שליחה חוזרת תמשיך מאותו מקום')
+            else:
+                transfer.finish(False, 'החיבור נקטע באמצע')
+            return None, 'peer_cancelled' if transfer.cancelled else None
         except Exception as exc:
+            if transfer is None:
+                raise
             if transfer.cancelled:
                 transfer.finish(False)
                 return None, 'peer_cancelled'
@@ -371,6 +526,8 @@ class SocketManager:
                     os.remove(part_path)
                 except OSError:
                     pass
+            with self._receiving_lock:
+                self._receiving.pop(claim, None)
 
     def _extract_zip_archive(self, zip_path, folder_name, transfer=None):
         """
@@ -425,25 +582,27 @@ class SocketManager:
 
     def send_data(self, target_ip, msg_type, payload_data, sender_id, sender_name, metadata=None, port=None,
                   auth=None, extra=None, connect_timeout=CONNECT_TIMEOUT, transfer=None, source=None,
-                  expect_ack=False):
+                  expect_ack=False, peer_caps='', finish=True):
         """
         שולח הודעה/קובץ/תיקייה. auth: {'secret': S} לחתימת HMAC, או {'pair_secret': S}
         להיכרות ראשונה. extra: שדות נוספים ל-header (recipient_id, want_reply...).
         source: מקור נתונים מוכן (ראה sources.py); בלעדיו נוצר מקור מהנתיב שב-payload_data.
+        peer_caps: היכולות שהצד השני הודיע עליהן (הצפנה, המשך העברה).
+        finish=False: הקורא מסיים את ה-transfer בעצמו (למשל כדי לנסות שוב).
         expect_ack: הצד השני תומך באישורים, ולכן סגירה בלי אישור היא כישלון.
         מחזיר True רק אם הצד השני קיבל ואישר (או גרסה ישנה שלא שולחת אישור).
         """
         if msg_type in ('file', 'folder') and transfer is None:
             transfer = self.transfers.create('send', os.path.basename(str(payload_data or '')), target_ip)
         ok, error = self._send(target_ip, msg_type, payload_data, sender_id, sender_name, metadata or {}, port,
-                               auth, extra, connect_timeout, transfer, source, expect_ack)
+                               auth, extra, connect_timeout, transfer, source, expect_ack, peer_caps.split(','))
         self._local.error = error
-        if transfer:
+        if transfer and finish:
             transfer.finish(ok, SEND_ERRORS.get(error, 'השליחה נכשלה'))
         return ok
 
     def _send(self, target_ip, msg_type, payload_data, sender_id, sender_name, metadata, port,
-              auth, extra, connect_timeout, transfer, source, expect_ack):
+              auth, extra, connect_timeout, transfer, source, expect_ack, peer_caps):
         payload = None
         sock = None
         connected = False
@@ -459,7 +618,9 @@ class SocketManager:
                 "ts": int(time.time()),
                 "nonce": uuid.uuid4().hex,
                 "proto": PROTOCOL_VERSION,
+                "caps": CAPS,
             }
+            resumable = False
             if msg_type in ('link', 'text', 'hello', 'discover'):
                 payload = (payload_data or '').encode('utf-8')
                 if len(payload) > MAX_HEADER_BYTES:
@@ -475,6 +636,10 @@ class SocketManager:
                 if source.size > MAX_TRANSFER_BYTES:
                     return False, 'too_large'
                 header["size"] = source.size
+                resumable = 'resume1' in peer_caps and bool(getattr(source, 'fid', None))
+                header["xfer"] = transfer.id       # קבוע בכל הניסיונות של אותה שליחה
+                if resumable:
+                    header["fid"] = source.fid
                 if msg_type == 'folder':
                     name = metadata.get('folder_name') or getattr(source, 'root_name', None) \
                         or os.path.splitext(os.path.basename(str(payload_data)))[0]
@@ -502,12 +667,36 @@ class SocketManager:
             if transfer:
                 transfer.on_cancel(lambda: self._abort(sock))
 
+            if 'enc1' in peer_caps:
+                # עד שיש סוד מוסכם הערוץ מוצפן אך לא חתום; הסוד עצמו עובר בתוכו
+                secured, error = self._open_secure(sock, sender_id, (extra or {}).get('recipient_id'),
+                                                   (auth or {}).get('secret'))
+                if error:
+                    return False, error
+                sock = secured
+
             sock.sendall(struct.pack('>I', len(header_bytes)) + header_bytes)
             if payload is not None:
                 sock.sendall(payload)
             else:
+                skip = 0
+                if resumable:
+                    transfer.set_state('waiting')
+                    answer = sock.recv(1)
+                    if answer == ACK_REJECTED:
+                        return False, REJECT_REASONS.get(sock.recv(1), 'rejected')
+                    raw_offset = self._recv_exact(sock, 8) if answer == BODY_READY else b''
+                    if len(raw_offset) < 8:
+                        return False, 'io'
+                    skip = struct.unpack('>Q', raw_offset)[0]
+                    if skip > source.size:
+                        return False, 'io'
                 transfer.set_state('sending')
-                for chunk in coalesce(source.chunks()):
+                if skip:
+                    transfer.jump(skip)
+                if resumable:
+                    sock.settimeout(RESUMABLE_STALL_TIMEOUT)
+                for chunk in coalesce(source.chunks(skip) if skip else source.chunks()):
                     transfer.check()
                     if select.select([sock], [], [], 0)[0]:
                         # תשובה לפני הסוף = הצד השני דחה; אין טעם לשלוח את השאר
@@ -626,7 +815,7 @@ class DiscoveryManager:
 
     def _payload(self):
         return json.dumps({"id": self.my_id, "name": self.my_name, "port": self.chat_port,
-                           "proto": PROTOCOL_VERSION, "platform": "windows"}).encode('utf-8')
+                           "proto": PROTOCOL_VERSION, "platform": "windows", "caps": CAPS}).encode('utf-8')
 
     def announce_to(self, ip):
         """שולח את הודעת הגילוי ישירות לכתובת אחת (unicast) — עובד גם כשה-broadcast חסום,
@@ -685,8 +874,9 @@ class DiscoveryManager:
                 proto = peer_info.get('proto')
                 proto = proto if isinstance(proto, int) else 1
                 platform = peer_info.get('platform') if isinstance(peer_info.get('platform'), str) else None
+                caps = peer_info.get('caps') if isinstance(peer_info.get('caps'), str) else ''
                 if isinstance(peer_id, str) and isinstance(peer_name, str) and peer_id and self.on_peer_found_callback:
-                    self.on_peer_found_callback(peer_id, peer_name, addr[0], peer_port, proto, platform)
+                    self.on_peer_found_callback(peer_id, peer_name, addr[0], peer_port, proto, platform, caps)
             except socket.timeout:
                 continue
             except OSError:

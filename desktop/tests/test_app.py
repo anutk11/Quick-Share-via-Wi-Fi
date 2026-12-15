@@ -101,7 +101,7 @@ def test_message_for_other_recipient_rejected(pair):
     a.db.add_or_update_contact('old-device', 'Old', '127.0.0.1', b.port)
     a.current_chat_id = 'old-device'
     a._send_and_save('old-device', '127.0.0.1', 'text', 'secret stuff')
-    assert a.sock.last_send_error == 'rejected'
+    assert a.sock.last_send_error == 'auth'
     assert b.db.get_contacts() == [] or b.db.get_chat_history(a.my_id) == []
 
 
@@ -123,25 +123,75 @@ def test_ping_still_pops_up(pair):
     assert wait_for(lambda: b.popups == ['A'])
 
 
+def post_drop(session, path, data):
+    import urllib.parse
+    url = f"{session['url']}&s={session['id']}&p={urllib.parse.quote(path)}"
+    with urllib.request.urlopen(urllib.request.Request(url, data=data, method='POST')) as r:
+        return json.load(r)['ok']
+
+
 def test_dropped_folder_keeps_its_name(pair):
-    """באג 3+4: גרירה בחלקים, והתיקייה מגיעה בשם המקורי."""
-    import base64
     a, b = pair
+    a.drop_server.start()
     a.on_peer_discovered(b.my_id, 'B', '127.0.0.1', b.port, 2)
     assert wait_for(lambda: both_confirmed(a, b))
-    sid = a.drop_begin(b.my_id, 'folder', 'תמונות')
     data = os.urandom(10_000)
-    assert a.drop_chunk(sid, 'תמונות/sub/x.bin', base64.b64encode(data[:6000]).decode(), 0)
-    assert a.drop_chunk(sid, 'תמונות/sub/x.bin', base64.b64encode(data[6000:]).decode(), 6000)
-    assert not a.drop_chunk(sid, 'תמונות/../../evil.txt', base64.b64encode(b'x').decode(), 0) or \
-        not os.path.exists(os.path.join(a.base_dir, 'evil.txt'))
-    assert a.drop_finish(sid)
+    session = a.drop_begin(b.my_id, 'folder', 'תמונות', len(data))
+    assert post_drop(session, 'תמונות/sub/x.bin', data)
+    post_drop(session, 'תמונות/../../evil.txt', b'x')
+    assert not os.path.exists(os.path.join(a.base_dir, 'evil.txt'))
+    assert a.drop_finish(session['id'])
     assert wait_for(lambda: b.db.get_chat_history(a.my_id))
     received = b.db.get_chat_history(a.my_id)[0]
     assert received['type'] == 'folder'
     assert os.path.basename(received['content']) == 'תמונות'
     assert open(os.path.join(received['content'], 'sub', 'x.bin'), 'rb').read() == data
     assert wait_for(lambda: not os.listdir(a.drop_dir))           # הקבצים הזמניים נמחקו
+
+
+def test_dropped_file_streams_without_temp_copy(pair):
+    """קובץ שנגרר מתחיל להגיע למקבל לפני שהדפדפן סיים למסור אותו, ובלי עותק בדיסק."""
+    import socket
+    from urllib.parse import quote, urlparse
+    a, b = pair
+    a.drop_server.start()
+    a.on_peer_discovered(b.my_id, 'B', '127.0.0.1', b.port, 2)
+    assert wait_for(lambda: both_confirmed(a, b))
+    data = os.urandom(3_000_000)
+    session = a.drop_begin(b.my_id, 'file', 'סרט.bin', len(data))
+    url = urlparse(session['url'])
+    c = socket.create_connection((url.hostname, url.port))
+    c.sendall(f"POST {url.path}?{url.query}&s={session['id']}&p={quote('x')} HTTP/1.0\r\n"
+              f"Content-Length: {len(data)}\r\n\r\n".encode() + data[:1_000_000])
+    assert wait_for(lambda: any(t['direction'] == 'receive' and t['done'] > 500_000
+                                for t in b.sock.transfers.active()))
+    assert not os.path.exists(a.drop_dir)
+    c.sendall(data[1_000_000:])
+    assert b'"ok": true' in c.makefile('rb').read()
+    c.close()
+    received = b.db.get_chat_history(a.my_id)[0]
+    assert os.path.basename(received['content']) == 'סרט.bin'
+    assert open(received['content'], 'rb').read() == data
+
+
+def test_drop_server_requires_token(pair):
+    a, _ = pair
+    a.drop_server.start()
+    with pytest.raises(urllib.error.HTTPError):
+        urllib.request.urlopen(urllib.request.Request(a.drop_server.url[:-3] + 'xyz', data=b'x', method='POST'))
+
+
+def test_failed_text_returns_to_input(pair):
+    a, _ = pair
+    a.db.add_or_update_contact('gone', 'Gone', '127.0.0.1', 1)
+    eel.calls.clear()
+    assert a._send_and_save('gone', '127.0.0.1', 'text', 'הודעה חשובה') is False
+    assert ('restore_message', ('הודעה חשובה',)) in eel.calls
+
+
+def test_port_returns_to_default(tmp_path):
+    (tmp_path / 'my_identity.json').write_text('{"id": "x", "name": "n", "port": 6123}')
+    assert 5050 <= main.ChatApp(base_dir=str(tmp_path), start_services=False).port < 5100
 
 
 def test_settings_generate_unique_hotspot_credentials(tmp_path):

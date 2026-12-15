@@ -1,0 +1,6 @@
+eel==0.18.2
+gevent>=24.2
+gevent-websocket==0.10.1
+bottle==0.13.4
+bottle-websocket==0.2.9
+winsdk==1.0.0b10; sys_platform == "win32"

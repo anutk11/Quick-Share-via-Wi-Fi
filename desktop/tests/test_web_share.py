@@ -51,3 +51,40 @@ def test_download_and_upload_with_key(share, tmp_path):
     with pytest.raises(urllib.error.HTTPError):
         urllib.request.urlopen(req)
     assert len(share.list_uploads()) == 1
+
+
+def test_folder_is_zipped_while_downloading(share, tmp_path):
+    import io
+    import zipfile
+    folder = tmp_path / 'תמונות'
+    folder.mkdir()
+    (folder / 'a.txt').write_text('hello')
+    item = share.add_folder(str(folder))
+    url = f"http://127.0.0.1:{share._actual_port}/download?id={item['id']}&k={share._access_key}"
+    with urllib.request.urlopen(url) as r:
+        data = r.read()
+        assert int(r.headers['Content-Length']) == len(data) == item['size']
+    assert zipfile.ZipFile(io.BytesIO(data)).read('תמונות/a.txt') == b'hello'
+
+
+def test_download_resumes(share, tmp_path):
+    f = tmp_path / 'f.bin'
+    f.write_bytes(b'0123456789')
+    item = share.add_file(str(f))
+    req = urllib.request.Request(f"http://127.0.0.1:{share._actual_port}/download?id={item['id']}&k={share._access_key}",
+                                 headers={'Range': 'bytes=4-'})
+    with urllib.request.urlopen(req) as r:
+        assert r.status == 206 and r.headers['Content-Range'] == 'bytes 4-9/10' and r.read() == b'456789'
+
+
+def test_cut_upload_is_not_saved(share, tmp_path):
+    import os
+    import socket
+    import time
+    body = b'--B\r\nContent-Disposition: form-data; name="files"; filename="a.bin"\r\n\r\n' + b'x' * 5000
+    c = socket.create_connection(('127.0.0.1', share._actual_port))
+    c.sendall(f'POST /upload?k={share._access_key} HTTP/1.0\r\nContent-Type: multipart/form-data; boundary=B\r\n'
+              f'Content-Length: 100000\r\n\r\n'.encode() + body)
+    c.close()
+    time.sleep(0.5)
+    assert share.list_uploads() == [] and os.listdir(share._upload_dir) == []

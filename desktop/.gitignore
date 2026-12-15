@@ -1,0 +1,17 @@
+# נתונים אישיים — לעולם לא במאגר
+my_identity.json
+settings.json
+local_chat.db*
+Received_Files/
+Dropped_Files/
+Browser_Uploads/
+Saved_Files/
+
+# סביבה ותוצרי בנייה
+.venv*/
+__pycache__/
+.pytest_cache/
+build/
+dist/
+*.exe
+*.rar

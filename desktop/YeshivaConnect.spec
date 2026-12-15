@@ -1,7 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 from PyInstaller.utils.hooks import collect_all
 
-datas = [('web', 'web'), ('.venv\\Lib\\site-packages\\eel\\eel.js', 'eel')]
+datas = [('web', 'web')]     # eel.js נאסף על ידי collect_all
 binaries = []
 hiddenimports = ['bottle_websocket', 'gevent', 'geventwebsocket']
 tmp_ret = collect_all('eel')
@@ -35,7 +35,7 @@ exe = EXE(
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
-    upx=True,
+    upx=False,     # קובץ דחוס ב-UPX מסומן לעיתים קרובות בטעות כווירוס
     upx_exclude=[],
     runtime_tmpdir=None,
     console=False,

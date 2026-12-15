@@ -5,16 +5,17 @@ import secrets
 import os
 import re
 import shutil
-import socket
 import tempfile
 import threading
 import time
 import uuid
-import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote, unquote, urlparse, parse_qs
 
-MAX_UPLOAD_BYTES = 5 * 1024 * 1024 * 1024  # 5GB לגוף העלאה בודד מהדפדפן
+from sources import FileSource, FolderSource, SourceChanged, coalesce
+from transfers import TransferCancelled, TransferRegistry
+
+MAX_UPLOAD_BYTES = 100 * 1024 * 1024 * 1024  # 100GB לגוף העלאה בודד מהדפדפן
 DISK_RESERVE_BYTES = 1024 * 1024 * 1024    # לא מקבלים העלאה שתשאיר פחות מ-1GB פנוי
 
 _INVALID_NAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
@@ -73,8 +74,8 @@ class _MultipartReader:
         self._save_dir = save_dir
         self._sanitize = name_sanitizer
         self._buf = b''
-        self._progress_cb = progress_cb
-        self._last_percent = 0
+        self._temp_paths = []
+        self._progress_cb = progress_cb     # callable(בתים שנקראו עכשיו)
 
     def _read_more(self):
         if self._remaining <= 0:
@@ -82,16 +83,8 @@ class _MultipartReader:
         want = min(self.CHUNK, self._remaining)
         chunk = self._rfile.read(want)
         self._remaining -= len(chunk)
-        # דיווח התקדמות לפי בתים שנקראו מהרשת (עבור פס ההתקדמות בתוכנה המארחת)
-        if self._progress_cb and self._content_length > 0:
-            read_so_far = self._content_length - self._remaining
-            percent = int((read_so_far / self._content_length) * 100)
-            if percent >= self._last_percent + 1:
-                self._last_percent = percent
-                try:
-                    self._progress_cb(percent)
-                except Exception:
-                    pass
+        if self._progress_cb and chunk:
+            self._progress_cb(len(chunk))
         return chunk
 
     def _fill(self, min_len):
@@ -148,12 +141,14 @@ class _MultipartReader:
             if filename:
                 safe_name = self._sanitize(filename)
                 fd, temp_path = tempfile.mkstemp(prefix='upload_', dir=self._save_dir)
+                self._temp_paths.append(temp_path)
                 with os.fdopen(fd, 'wb') as out:
-                    wrote_any = self._stream_until_boundary(out.write)
-                if wrote_any:
-                    saved.append((safe_name, temp_path))
-                else:
+                    self._stream_until_boundary(out.write)
+                if self._stream_ended:
+                    # החיבור נקטע לפני סוף הקובץ: לא שומרים קובץ חלקי כאילו הגיע במלואו
                     self._safe_remove(temp_path)
+                else:
+                    saved.append((safe_name, temp_path))
             else:
                 # חלק שאינו קובץ (שדה טקסט) — נצרוך ונזרוק
                 self._stream_until_boundary(None)
@@ -161,6 +156,11 @@ class _MultipartReader:
             if self._stream_ended:
                 break
         return saved
+
+    def discard(self):
+        """מוחק קבצים זמניים של העלאה שנכשלה."""
+        for path in self._temp_paths:
+            self._safe_remove(path)
 
     def _extract_filename(self, disposition):
         # עדיפות ל-filename* (RFC 5987) — מקודד percent ב-UTF-8
@@ -251,7 +251,7 @@ class WebShareManager:
     """
 
     def __init__(self, host_ip_provider=None, port=8080, upload_dir="Browser_Uploads"):
-        self._items = {}  # id -> {"id","name","path","size","is_temp"}
+        self._items = {}  # id -> {"id","name","path","size","is_folder"}
         self._uploads = {}  # id -> {"id","name","path","size","time_str"}
         self._lock = threading.Lock()
         self._server = None
@@ -262,43 +262,25 @@ class WebShareManager:
         self._host_ip_provider = host_ip_provider  # callable שמחזיר IP להצגה למשתמש
         self._upload_dir = os.path.abspath(upload_dir)
         self.on_upload_callback = None  # נקרא עם רשומת ההעלאה כשמתקבל קובץ מהדפדפן
-        self.on_progress_callback = None  # callable(direction, percent) — לפס התקדמות בתוכנה המארחת
+        self.transfers = TransferRegistry()  # מוחלף ברישום של התוכנה, כדי שההתקדמות תופיע בחלון
 
     # ------------------------- ניהול פריטים -------------------------
     def add_file(self, file_path):
         """מוסיף קובץ בודד לשיתוף. מחזיר את רשומת הפריט או None."""
         if not file_path or not os.path.isfile(file_path):
             return None
-        return self._register(os.path.basename(file_path), file_path, is_temp=False)
+        return self._register(os.path.basename(file_path), file_path, os.path.getsize(file_path))
 
     def add_folder(self, folder_path):
-        """דוחס תיקייה ל-zip זמני ומוסיף אותו לשיתוף."""
+        """משתף תיקייה. ה-ZIP נוצר תוך כדי ההורדה, בלי המתנה ובלי קובץ זמני."""
         if not folder_path or not os.path.isdir(folder_path):
             return None
-        folder_name = os.path.basename(os.path.normpath(folder_path))
-        archive_path = self._zip_folder(folder_path, folder_name)
-        return self._register(f"{folder_name}.zip", archive_path, is_temp=True)
+        source = FolderSource(folder_path)
+        return self._register(f"{source.root_name}.zip", folder_path, source.size, is_folder=True)
 
-    def _zip_folder(self, folder_path, folder_name):
-        temp_fd, archive_path = tempfile.mkstemp(suffix='.zip', prefix='webshare_')
-        os.close(temp_fd)
-        with zipfile.ZipFile(archive_path, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
-            for root, _, files in os.walk(folder_path):
-                rel_root = os.path.relpath(root, folder_path)
-                rel_root = '' if rel_root == '.' else rel_root
-                for filename in files:
-                    full_path = os.path.join(root, filename)
-                    arcname = os.path.join(folder_name, rel_root, filename) if rel_root else os.path.join(folder_name, filename)
-                    zf.write(full_path, arcname)
-        return archive_path
-
-    def _register(self, name, path, is_temp):
+    def _register(self, name, path, size, is_folder=False):
         item_id = uuid.uuid4().hex
-        try:
-            size = os.path.getsize(path)
-        except OSError:
-            size = 0
-        record = {"id": item_id, "name": name, "path": path, "size": size, "is_temp": is_temp}
+        record = {"id": item_id, "name": name, "path": path, "size": size, "is_folder": is_folder}
         with self._lock:
             self._items[item_id] = record
         return {"id": item_id, "name": name, "size": size, "size_h": _human_size(size)}
@@ -306,8 +288,6 @@ class WebShareManager:
     def remove_item(self, item_id):
         with self._lock:
             record = self._items.pop(item_id, None)
-        if record and record.get("is_temp"):
-            self._remove_path(record["path"])
         return bool(record)
 
     def list_items(self):
@@ -453,7 +433,7 @@ class WebShareManager:
         return None
 
     def stop(self):
-        """עוצר את השרת ומנקה קבצי zip זמניים."""
+        """עוצר את השרת ומרוקן את רשימת השיתוף."""
         server = self._server
         self._server = None
         self._actual_port = None
@@ -465,11 +445,7 @@ class WebShareManager:
             except Exception:
                 pass
         with self._lock:
-            records = list(self._items.values())
             self._items.clear()
-        for record in records:
-            if record.get("is_temp"):
-                self._remove_path(record["path"])
 
     def get_url(self):
         if self._actual_port is None:
@@ -493,15 +469,6 @@ class WebShareManager:
         }
 
     # ------------------------- קליטת העלאות מהדפדפן -------------------------
-    def _emit_progress(self, direction, percent):
-        """מדווח התקדמות העברה לתוכנה המארחת (אותו פס של העברות ה-socket)."""
-        cb = self.on_progress_callback
-        if cb:
-            try:
-                cb(direction, percent)
-            except Exception:
-                pass
-
     def _handle_upload(self, handler):
         """קולט קבצים שהדפדפן מעלה, שומר לתיקיית ההעלאות, ומחזיר תשובה."""
         ajax = handler.headers.get('X-Upload-Ajax') == '1'
@@ -533,12 +500,12 @@ class WebShareManager:
             self._upload_respond(handler, error=1, ajax=ajax)
             return
         saved_count = 0
-        # פס התקדמות מיידי (0%) בתוכנה המארחת ברגע שמתחילים לקבל מהדפדפן
-        self._emit_progress('receive', 0)
+        transfer = self.transfers.create('receive', 'קבצים מהדפדפן', handler.client_address[0], content_length, 'receiving')
+        reader = None
         try:
             reader = _MultipartReader(handler.rfile, boundary, content_length,
                                      self._upload_dir, _sanitize_upload_name,
-                                     progress_cb=lambda pct: self._emit_progress('receive', pct))
+                                     progress_cb=transfer.advance)
             time_str = time.strftime('%H:%M')
             for safe_name, temp_path in reader.parse():
                 final_path = self._unique_upload_path(safe_name)
@@ -555,12 +522,21 @@ class WebShareManager:
                     except Exception:
                         pass
         except Exception as exc:
-            print(f"[WebShare] upload error: {exc}")
-            self._emit_progress('receive', 100)  # מנקה את פס ההתקדמות בתוכנה המארחת
+            print(f"[WebShare] upload error: {exc!r}")
+            if reader:
+                reader.discard()
+            transfer.finish(False, 'ההעלאה נקטעה')
+            handler.close_connection = True
             self._upload_respond(handler, error=1, ajax=ajax)
             return
 
-        self._emit_progress('receive', 100)  # סיום — מסתיר את הפס בתוכנה המארחת
+        while reader._read_more():      # סיומת הבקשה שאחרי הקובץ האחרון
+            pass
+        if reader._remaining > 0 or not saved_count:
+            transfer.finish(False, 'ההעלאה נקטעה')
+            self._upload_respond(handler, error=1, ajax=ajax)
+            return
+        transfer.finish(True)
         self._upload_respond(handler, uploaded=saved_count, ajax=ajax)
 
     @staticmethod
@@ -603,45 +579,59 @@ class WebShareManager:
     # ------------------------- הגשת תוכן -------------------------
     def _serve_download(self, handler, item_id):
         record = self._get_item(item_id)
-        if not record or not os.path.isfile(record["path"]):
+        source = None
+        if record:
+            try:
+                source = FolderSource(record["path"]) if record["is_folder"] else FileSource(record["path"])
+            except OSError:
+                pass
+        if source is None or (record["is_folder"] and not os.path.isdir(record["path"])):
+            body = 'File not found'.encode('utf-8')
             handler.send_response(404)
             handler.send_header('Content-Type', 'text/plain; charset=utf-8')
+            handler.send_header('Content-Length', str(len(body)))
             handler.end_headers()
-            handler.wfile.write('File not found'.encode('utf-8'))
+            handler.wfile.write(body)
             return
-        path = record["path"]
-        size = os.path.getsize(path)
-        handler.send_response(200)
-        handler.send_header('Content-Type', _guess_content_type(path))
+
+        # המשך הורדה שנקטעה (Range) — לקבצים בלבד, כי ה-ZIP של תיקייה נוצר מחדש בכל פעם
+        total, span = source.size, None
+        if not record["is_folder"]:
+            span = self._parse_range(handler.headers.get('Range'), total)
+            if span:
+                source = FileSource(record["path"], span[0], span[1] - span[0] + 1)
+        handler.send_response(206 if span else 200)
+        handler.send_header('Content-Type', 'application/zip' if record["is_folder"] else _guess_content_type(record["path"]))
         # שם קובץ בכותרת, כולל תמיכה בשמות לא-לטיניים (RFC 5987)
         ascii_name = record["name"].encode('ascii', 'ignore').decode('ascii') or 'download'
         handler.send_header(
             'Content-Disposition',
             f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(record['name'])}"
         )
-        handler.send_header('Content-Length', str(size))
+        handler.send_header('Content-Length', str(source.size))
+        if not record["is_folder"]:
+            handler.send_header('Accept-Ranges', 'bytes')
+        if span:
+            handler.send_header('Content-Range', f'bytes {span[0]}-{span[1]}/{total}')
         handler.end_headers()
-        # פס התקדמות בתוכנה המארחת בזמן שהחבר מוריד קובץ ששותף
-        self._emit_progress('send', 0)
-        sent_bytes = 0
-        last_percent = 0
+        transfer = self.transfers.create('send', record["name"], handler.client_address[0], source.size, 'sending')
         try:
-            with open(path, 'rb') as f:
-                while True:
-                    chunk = f.read(65536)
-                    if not chunk:
-                        break
-                    handler.wfile.write(chunk)
-                    sent_bytes += len(chunk)
-                    if size > 0:
-                        percent = int((sent_bytes / size) * 100)
-                        if percent >= last_percent + 1:
-                            last_percent = percent
-                            self._emit_progress('send', percent)
-        except (BrokenPipeError, ConnectionResetError, OSError):
-            pass
-        finally:
-            self._emit_progress('send', 100)  # סיום/ניתוק — מסתיר את הפס בתוכנה המארחת
+            for chunk in coalesce(source.chunks()):
+                handler.wfile.write(chunk)
+                transfer.advance(len(chunk))
+            transfer.finish(True)
+        except (OSError, SourceChanged, TransferCancelled):
+            transfer.finish(False, 'ההורדה הופסקה')
+
+    @staticmethod
+    def _parse_range(value, total):
+        """טווח יחיד בלבד. מחזיר (התחלה, סוף) או None לשליחת הקובץ כולו."""
+        match = re.match(r'^bytes=(\d+)-(\d*)$', value or '')
+        if not match:
+            return None
+        start = int(match.group(1))
+        end = min(int(match.group(2) or total - 1), total - 1)
+        return (start, end) if start <= end else None
 
     def _render_index(self, query=None):
         query = query or {}
@@ -766,7 +756,7 @@ class WebShareManager:
     {banner_html}
     <h1>📥 הורדת קבצים</h1>
     <div class="subtitle">קבצים ששותפו איתך דרך YeshivaConnect — לחץ להורדה.</div>
-    {rows_html}
+    <div id="files">{rows_html}</div>
 
     <h2>📤 העלאת קבצים למחשב</h2>
     <div class="upload">
@@ -854,6 +844,7 @@ class WebShareManager:
         var count = null;
         try {{ count = JSON.parse(xhr.responseText).uploaded; }} catch (err) {{ count = null; }}
         if (count === null) {{ location.href = '/?' + KQ; }}
+        else if (!count) {{ location.href = '/?upload_error=1&' + KQ; }}
         else {{ location.href = '/?uploaded=' + count + '&' + KQ; }}
       }});
       xhr.addEventListener('error', function() {{ location.href = '/?upload_error=1&' + KQ; }});
@@ -908,9 +899,16 @@ class WebShareManager:
       document.addEventListener(evt, function(e) {{ e.preventDefault(); }});
     }});
 
-    // רענון עדין כדי לראות קבצים חדשים שהמשתמש הוסיף — נעצר בזמן העלאה
-    // (רענון לכתובת הבסיס — כדי שבאנר "הועלו" לא יחזור שוב ושוב)
-    setTimeout(function() {{ if (!uploadingActive) location.href = '/?' + KQ; }}, 8000);
+    // מעדכן רק את רשימת הקבצים. רענון של כל הדף מחק בחירת קבצים שעוד לא הועלו
+    setInterval(function() {{
+      if (uploadingActive) return;
+      fetch('/?' + KQ).then(function(r) {{ return r.ok ? r.text() : null; }}).then(function(page) {{
+        if (!page) return;
+        var fresh = new DOMParser().parseFromString(page, 'text/html').getElementById('files');
+        var box = document.getElementById('files');
+        if (fresh && fresh.innerHTML !== box.innerHTML) box.innerHTML = fresh.innerHTML;
+      }}).catch(function() {{}});
+    }}, 5000);
   </script>
 </body>
 </html>"""

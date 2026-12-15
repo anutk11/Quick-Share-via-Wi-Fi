@@ -36,7 +36,7 @@ object FileSaveUtils {
     private const val TAG = "FileSaveUtils"
     private const val APP_DIR = "Wi-Fi Share"
     private const val BUFFER = 64 * 1024
-    private const val MAX_EXTRACT_BYTES = 20L * 1024 * 1024 * 1024
+    private const val MAX_EXTRACT_BYTES = 100L * 1024 * 1024 * 1024
     private const val MAX_EXTRACT_ENTRIES = 200_000
 
     data class SavedFile(val displayName: String, val uri: Uri?)

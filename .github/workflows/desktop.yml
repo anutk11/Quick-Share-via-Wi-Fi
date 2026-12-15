@@ -1,0 +1,48 @@
+name: Desktop app
+
+# בדיקות ובניית EXE לניסיון. הקובץ מופיע כ-artifact בעמוד הריצה, ולא מתפרסם ב-Releases.
+on:
+  push:
+    branches-ignore: [builds]
+    paths: ["desktop/**", ".github/workflows/desktop.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: desktop
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt pytest pyinstaller
+      - name: Tests
+        run: python -m pytest -q
+      - name: Build EXE
+        run: pyinstaller --noconfirm YeshivaConnect.spec
+      - name: Start the EXE and check that the window is served
+        shell: pwsh
+        run: |
+          $p = Start-Process dist/YeshivaConnect.exe -PassThru
+          $ok = $false
+          foreach ($i in 1..40) {
+            Start-Sleep 1
+            try { if ((Invoke-WebRequest http://127.0.0.1:8000/index.html -UseBasicParsing).Content -match 'YeshivaConnect') { $ok = $true; break } } catch {}
+          }
+          Get-Process YeshivaConnect -ErrorAction SilentlyContinue | Stop-Process -Force
+          if (-not $ok) { throw "The EXE did not start" }
+          Remove-Item dist/*.json, dist/*.db -ErrorAction SilentlyContinue
+      - uses: actions/upload-artifact@v4
+        with:
+          name: YeshivaConnect
+          path: desktop/dist/YeshivaConnect.exe
+          retention-days: 14

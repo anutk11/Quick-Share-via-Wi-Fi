@@ -79,7 +79,7 @@ def test_rejected_before_body_writes_nothing(server, tmp_path):
     f.write_bytes(os.urandom(1024))
     s = sender(tmp_path)
     assert s.send_data('127.0.0.1', 'file', str(f), 'sid', 'name', port=server.port) is False
-    assert s.last_send_error == 'rejected'
+    assert s.last_send_error == 'auth'
     assert os.listdir(server.save_dir) == []
     assert s.send_data('127.0.0.1', 'text', 'hi', 'sid', 'name', port=server.port) is False
     assert server.received == []

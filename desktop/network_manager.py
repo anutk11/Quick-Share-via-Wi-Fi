@@ -110,6 +110,7 @@ class NetworkManager:
         self.active_key = default_key
         self.last_error = None
         self._started_with_netsh_elevated = False
+        self._started_here = False      # לא מכבים בסגירה נקודה חמה שהמשתמש הפעיל בעצמו קודם
 
     def set_credentials(self, ssid=None, key=None):
         """מעדכן SSID/סיסמה לנקודה החמה (מגיע מההגדרות). ערך לא תקין => נשארת ברירת המחדל."""
@@ -124,7 +125,7 @@ class NetworkManager:
         ssid_value = (ssid or self.default_ssid).strip()
         key_value = (key or self.default_key).strip()
         return [
-            ["netsh", "wlan", "set", "hostednetwork", f"mode=allow", f"ssid={ssid_value}", f"key={key_value}"],
+            ["netsh", "wlan", "set", "hostednetwork", "mode=allow", f"ssid={ssid_value}", f"key={key_value}"],
             ["netsh", "wlan", "start", "hostednetwork"],
         ]
 
@@ -150,17 +151,19 @@ class NetworkManager:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            errors='replace',   # פלט בעברית לא תמיד בקידוד שפייתון מצפה לו
             creationflags=creationflags,
             check=False,
+            timeout=60,
         )
 
     def _try_netsh_hotspot(self):
         try:
             status_result = self._run_netsh(["netsh", "wlan", "show", "hostednetwork"])
-            if status_result.returncode == 0 and "Status: Started" in status_result.stdout:
+            if status_result.returncode == 0 and re.search(r"^\s*(Status|מצב)\s*:\s*(Started|הופעל)", status_result.stdout or "", re.M):
                 self.current_mode = NetworkMode.WIFI_HOTSPOT
                 return self.current_mode, "Success: Wi-Fi Hotspot already active."
-        except OSError as exc:
+        except (OSError, subprocess.TimeoutExpired) as exc:
             self.last_error = str(exc)
 
         if not (is_valid_ssid(self.default_ssid) and is_valid_key(self.default_key)):
@@ -169,7 +172,11 @@ class NetworkManager:
         commands = self._build_hosted_network_commands()
         if is_admin():
             for command in commands:
-                result = self._run_netsh(command)
+                try:
+                    result = self._run_netsh(command)
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    self.last_error = str(exc)
+                    return NetworkMode.NONE, self._friendly_netsh_error(str(exc))
                 output = ((result.stdout or "") + (result.stderr or "")).strip()
                 if result.returncode != 0:
                     self.last_error = output or "Unknown netsh error"
@@ -185,6 +192,7 @@ class NetworkManager:
                 return NetworkMode.NONE, self._friendly_netsh_error(output)
             self._started_with_netsh_elevated = True
 
+        self._started_here = True
         self.current_mode = NetworkMode.WIFI_HOTSPOT
         self.active_ssid = self.default_ssid
         self.active_key = self.default_key
@@ -229,6 +237,7 @@ class NetworkManager:
 
                 if result.status != operators.TetheringOperationStatus.SUCCESS:
                     raise Exception(f"Tethering operation failed with status: {result.status}")
+                self._started_here = True
 
             self.current_mode = NetworkMode.WIFI_HOTSPOT
 
@@ -254,28 +263,28 @@ class NetworkManager:
         return self._try_netsh_hotspot()
 
     def get_hotspot_ip(self):
-        """מחזיר את כתובת ה-IP של המחשב על מנשק הנקודה החמה (עדיפות ל-192.168.137.* של ICS)."""
+        """
+        הכתובת שמחשבים אחרים יכולים להגיע אליה: קודם הנקודה החמה (192.168.137.* של ICS),
+        אחר כך המתאם שמחובר לרשת בפועל, ורק בסוף כתובת כלשהי. הרשימה כוללת גם מתאמים
+        וירטואליים (VirtualBox, Hyper-V), וכתובת שלהם בברקוד לא הייתה עובדת.
+        """
         candidates = []
         try:
-            host = socket.gethostname()
-            for info in socket.getaddrinfo(host, None, socket.AF_INET):
+            for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
                 ip = info[4][0]
                 if ip and not ip.startswith('127.'):
                     candidates.append(ip)
         except Exception:
             pass
-        # עדיפות לתת-הרשת הטיפוסית של ICS/hostednetwork ב-Windows
         for ip in candidates:
             if ip.startswith('192.168.137.'):
                 return ip
-        if candidates:
-            return candidates[0]
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-                s.connect(('8.8.8.8', 80))
+                s.connect(('8.8.8.8', 80))      # UDP: לא נשלח כלום, רק בוחר מתאם יוצא
                 return s.getsockname()[0]
-        except Exception:
-            return '192.168.137.1'
+        except OSError:
+            return candidates[0] if candidates else '192.168.137.1'
 
     def get_hotspot_info(self):
         """פרטי הנקודה החמה הפעילה עבור יצירת QR/הצגה."""
@@ -333,7 +342,7 @@ class NetworkManager:
                 self.last_error = detail.strip()
                 return False, f"התחברות נכשלה: {self.last_error or 'שגיאה'}"
             return True, f"מתחבר לרשת {ssid}..."
-        except OSError as exc:
+        except (OSError, subprocess.TimeoutExpired) as exc:
             self.last_error = str(exc)
             return False, f"שגיאת מערכת: {exc}"
         finally:
@@ -350,6 +359,8 @@ class NetworkManager:
 
     async def stop_hotspot(self):
         """סגירה מסודרת של הנקודה החמה בעת סגירת התוכנה."""
+        if not self._started_here:
+            return False
         if self.hotspot_manager and self.current_mode == NetworkMode.WIFI_HOTSPOT:
             try:
                 import winsdk.windows.networking.networkoperators as operators
@@ -373,7 +384,7 @@ class NetworkManager:
                 if code == 0:
                     self.current_mode = NetworkMode.NONE
                     return True
-        except OSError:
+        except (OSError, subprocess.TimeoutExpired):
             pass
 
         self.current_mode = NetworkMode.NONE

@@ -88,6 +88,7 @@ def test_discovered_peer_updates_port_for_existing_contact():
         app.port = 5050
         app.db = db_module.DatabaseManager(os.path.join(tmpdir, 'contacts.db'))
         app._push_contacts = lambda: None
+        app._peer_proto, app._peer_platform = {}, {}
         app.current_chat_id = None
         app.current_chat_ip = None
         app.current_chat_port = None
@@ -99,14 +100,3 @@ def test_discovered_peer_updates_port_for_existing_contact():
         contacts = app.db.get_contacts()
         assert contacts[0]['port'] == 6000
 
-
-test_contact_merge_and_update()
-test_select_contact_uses_stored_port()
-test_text_message_roundtrip()
-test_find_free_port_skips_busy_port()
-test_discovered_peer_updates_port_for_existing_contact()
-print('contact merge test passed')
-print('select contact port test passed')
-print('text message roundtrip test passed')
-print('free port selection test passed')
-print('peer discovery port update test passed')

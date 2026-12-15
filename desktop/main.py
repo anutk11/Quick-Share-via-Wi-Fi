@@ -1,6 +1,5 @@
 import asyncio
 import atexit
-import base64
 import json
 import os
 import queue
@@ -25,9 +24,13 @@ except ImportError:  # pragma: no cover
 import eel
 
 from database_manager import DatabaseManager
+from drop_server import DropServer
 from network_manager import NetworkManager, generate_key, generate_ssid, is_valid_key, is_valid_ssid
-from socket_manager import (MAX_TRANSFER_BYTES, PROTOCOL_VERSION, DiscoveryManager, SocketManager,
+from socket_manager import (MAX_TRANSFER_BYTES, PROTOCOL_VERSION, SEND_ERRORS, DISK_RESERVE_BYTES, DiscoveryManager, SocketManager,
                             local_ipv4s, sanitize_filename, unique_path, verify_mac)
+from sources import FolderSource, ReaderSource, long_path
+from transfers import TransferCancelled
+from ui_bridge import ui
 from web_share import WebShareManager
 import qr_encoder
 
@@ -37,12 +40,34 @@ QR_PREFIX = "YCONNECT:"
 DANGEROUS_EXTENSIONS = {
     '.exe', '.com', '.bat', '.cmd', '.msi', '.msp', '.scr', '.pif', '.cpl', '.ps1', '.psm1',
     '.vbs', '.vbe', '.js', '.jse', '.wsf', '.wsh', '.hta', '.lnk', '.url', '.reg', '.jar',
+    '.py', '.pyw', '.iso', '.img', '.vhd', '.vhdx', '.chm', '.xll', '.vb', '.scf',
     '.msc', '.appx', '.msix', '.appref-ms', '.application', '.gadget', '.inf', '.sys', '.dll',
 }
 
 HELLO_INTERVAL_SECONDS = 20       # לכל היותר hello אחד לכל מחשב+כתובת בפרק זמן זה
 REJECT_NOTIFY_SECONDS = 60        # לא להציף בהתראות על הודעות שנחסמו
-DROP_MAX_CHUNK_BYTES = 8 * 1024 * 1024
+
+
+def write_json(path, data, **options):
+    """כתיבה אטומית: הפסקת חשמל באמצע לא תשאיר קובץ זהות/הגדרות פגום."""
+    temp = f"{path}.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        with open(temp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, **options)
+        os.replace(temp, path)
+    finally:
+        if os.path.exists(temp):
+            os.remove(temp)
+
+
+class Job:
+    """פריט בתור השליחה."""
+
+    def __init__(self, target_id, target_ip, msg_type, content, transfer, cleanup_path=None, source=None):
+        self.target_id, self.target_ip, self.msg_type = target_id, target_ip, msg_type
+        self.content, self.transfer, self.cleanup_path, self.source = content, transfer, cleanup_path, source
+        self.ok = False
+        self.finished = threading.Event()
 
 
 class ChatApp:
@@ -79,7 +104,6 @@ class ChatApp:
             upload_dir=self.web_share_upload_dir,
         )
         self.web_share.on_upload_callback = self._on_browser_upload
-        self.web_share.on_progress_callback = self.update_progress_bar
 
         self.current_chat_id = None
         self.current_chat_ip = None
@@ -96,18 +120,21 @@ class ChatApp:
         self._peer_platform = {}
         self._drops = {}
         self._drops_lock = threading.Lock()
+        self.drop_server = DropServer(self.receive_drop)
         self._closed = False
 
         # העברות קבצים רצות אחת אחרי השנייה (פס התקדמות אחד, בלי להעמיס על הרשת)
         self._transfer_queue = queue.Queue()
 
         self.sock.set_callback(self.handle_incoming_message)
-        self.sock.set_progress_callback(self.update_progress_bar)
+        self.sock.transfers.sink = lambda snapshot: ui.update_transfer(snapshot)
+        self.web_share.transfers = self.sock.transfers
         self.sock.set_authorize_callback(self.authorize_incoming)
         self.discovery = None
 
         if start_services:
             threading.Thread(target=self._transfer_worker, daemon=True).start()
+            self.drop_server.start()
             self.sock.start_server()
             self.port = self.sock.port
             self.save_identity()
@@ -156,8 +183,7 @@ class ChatApp:
 
     def _save_settings(self):
         try:
-            with open(self.settings_file, "w", encoding="utf-8") as f:
-                json.dump(self.settings, f, ensure_ascii=False, indent=2)
+            write_json(self.settings_file, self.settings, indent=2)
         except Exception as exc:
             print(f"[Settings] save error: {exc}")
 
@@ -196,7 +222,7 @@ class ChatApp:
         self.net.set_credentials(self.settings.get("hotspot_ssid"), self.settings.get("hotspot_key"))
         self._save_settings()
         if errors:
-            eel.show_notification("חלק מההגדרות לא נשמרו", "; ".join(errors))
+            ui.show_notification("חלק מההגדרות לא נשמרו", "; ".join(errors))
         return self.settings
 
     def choose_download_dir(self):
@@ -204,7 +230,7 @@ class ChatApp:
         if chosen:
             self.settings["download_dir"] = chosen
             self._save_settings()
-            eel.show_notification("עודכן", f"קבצים שמורים יישמרו אל: {chosen}")
+            ui.show_notification("עודכן", f"קבצים שמורים יישמרו אל: {chosen}")
         return self.settings.get("download_dir")
 
     # ------------------------- זהות -------------------------
@@ -225,8 +251,7 @@ class ChatApp:
         self.my_id = uuid.uuid4().hex
         self.my_name = self._default_name()
         os.makedirs(os.path.dirname(config_file), exist_ok=True)
-        with open(config_file, "w", encoding="utf-8") as f:
-            json.dump({"id": self.my_id, "name": self.my_name}, f)
+        write_json(config_file, {"id": self.my_id, "name": self.my_name})
 
     def _default_name(self):
         try:
@@ -236,8 +261,7 @@ class ChatApp:
 
     def save_identity(self):
         os.makedirs(os.path.dirname(self.identity_file), exist_ok=True)
-        with open(self.identity_file, "w", encoding="utf-8") as f:
-            json.dump({"id": self.my_id, "name": self.my_name, "port": self.port}, f, ensure_ascii=False)
+        write_json(self.identity_file, {"id": self.my_id, "name": self.my_name, "port": self.port})
 
     @staticmethod
     def _find_free_port(start_port=5050, max_attempts=20, host='0.0.0.0'):
@@ -258,35 +282,29 @@ class ChatApp:
         return 0
 
     def _load_port(self):
-        try:
-            with open(self.identity_file, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                port = data.get("port")
-                if isinstance(port, int) and port > 0:
-                    return self._find_free_port(start_port=port, max_attempts=10) or port
-        except Exception:
-            pass
+        # תמיד מנסים קודם את פורט ברירת המחדל: סריקה והוספה ידנית פונות אליו, ופורט חלופי
+        # שנשמר פעם אחת בגלל התנגשות רגעית היה נשאר לתמיד.
         return self._find_free_port(start_port=5050, max_attempts=30) or 5050
 
     # ------------------------- דחיפה לממשק -------------------------
     def _push_contacts(self):
         self.contacts = self.db.get_contacts()
-        eel.update_contacts_from_backend(self.contacts)
+        ui.update_contacts_from_backend(self.contacts)
 
     def _push_status(self, status, kind):
-        eel.update_network_status(status, kind)
+        ui.update_network_status(status, kind)
 
     def _push_my_name(self):
-        eel.update_my_name(self.my_name)
+        ui.update_my_name(self.my_name)
 
     def _push_chat(self):
         if not self.current_chat_id:
-            eel.refresh_chat_from_backend([])
+            ui.refresh_chat_from_backend([])
             return
-        eel.refresh_chat_from_backend(self.db.get_chat_history(self.current_chat_id))
+        ui.refresh_chat_from_backend(self.db.get_chat_history(self.current_chat_id))
 
-    def update_progress_bar(self, direction, percent):
-        eel.update_transfer_status("⬆️ שולח..." if direction == "send" else "⬇️ מקבל...", percent)
+    def cancel_transfer(self, transfer_id):
+        return self.sock.transfers.cancel(transfer_id)
 
     # ------------------------- אימות וזיהוי מחשבים -------------------------
     # כל זוג מחשבים מסכים פעם אחת (בהיכרות הראשונה) על סוד משותף אקראי, ומאז כל
@@ -381,7 +399,7 @@ class ChatApp:
         if now - self._reject_last.get(contact["id"], 0) > REJECT_NOTIFY_SECONDS:
             self._reject_last[contact["id"]] = now
             try:
-                eel.show_notification(
+                ui.show_notification(
                     "⚠️ נחסמה הודעה לא מאומתת",
                     f"מחשב בכתובת {sender_ip} התחזה ל-'{contact['name']}'. "
                     f"אם '{contact['name']}' הותקן מחדש — לחץ 'אפס אבטחה' ליד שמו.")
@@ -413,7 +431,7 @@ class ChatApp:
             self.db.set_contact_secret(contact_id, None, None, False)
             self._hello_last = {k: v for k, v in self._hello_last.items() if k[0] != contact_id}
             self._push_contacts()
-            eel.show_notification("אבטחה אופסה", "ההיכרות עם המחשב תתבצע מחדש בפעם הבאה שהוא יתחבר")
+            ui.show_notification("אבטחה אופסה", "ההיכרות עם המחשב תתבצע מחדש בפעם הבאה שהוא יתחבר")
             self._send_hello(contact_id, want_reply=True, force=True)
         return self.db.get_contacts()
 
@@ -473,7 +491,7 @@ class ChatApp:
 
         if msg_type == 'link' and content == '__CHAT_PING_REQ__':
             self._push_contacts()
-            eel.show_notification("🔔 פינג נכנס!", f"המחשב '{resolved_name}' מנסה להשיג אותך בצ'אט")
+            ui.show_notification("🔔 פינג נכנס!", f"המחשב '{resolved_name}' מנסה להשיג אותך בצ'אט")
             threading.Thread(target=self._show_ping_popup, args=(resolved_name,), daemon=True).start()
             return
 
@@ -482,12 +500,11 @@ class ChatApp:
         if msg_type in ('file', 'folder') and message_id:
             self.db.track_received_file(message_id, content)
         self._push_contacts()
-        eel.update_transfer_status("", 100)
 
         if self.current_chat_id == sender_id:
             self._push_chat()
         else:
-            eel.show_notification("הודעה חדשה", f"התקבלה הודעה חדשה מ-{resolved_name}")
+            ui.show_notification("הודעה חדשה", f"התקבלה הודעה חדשה מ-{resolved_name}")
 
     def _show_ping_popup(self, resolved_name):
         root = None
@@ -556,7 +573,13 @@ class ChatApp:
     # ------------------------- ממשק: אנשי קשר -------------------------
     def on_page_ready(self):
         self._push_contacts()
-        self._push_status("מצב רשת: לא מחובר", "idle")
+        info = self.net.get_hotspot_info()
+        if info["active"]:
+            self._push_status(f"נקודה חמה פעילה: {info['ssid']}", "success")
+        else:
+            self._push_status("נקודה חמה: כבויה", "idle")
+        for snapshot in self.sock.transfers.active():
+            ui.update_transfer(snapshot)
         self._push_my_name()
         self._push_chat()
         return True
@@ -595,7 +618,7 @@ class ChatApp:
     def select_contact(self, contact_id, contact_ip, contact_port=None):
         self.current_chat_id = contact_id
         self.current_chat_ip = self._resolve_contact_ip(contact_id, contact_ip)
-        self.current_chat_port = self._resolve_contact_port(contact_id, contact_ip, contact_port or self.current_chat_port or self.port)
+        self.current_chat_port = self._resolve_contact_port(contact_id, contact_ip, contact_port)
         self._push_chat()
         return self.db.get_chat_history(contact_id)
 
@@ -616,13 +639,13 @@ class ChatApp:
     def _current_target(self):
         """מחזיר (ip, port) של השיחה הנוכחית, או None עם הודעת שגיאה."""
         if not self.current_chat_id:
-            eel.show_notification("שגיאה", "בחר מחשב קודם")
+            ui.show_notification("שגיאה", "בחר מחשב קודם")
             return None
         target_ip = self._resolve_contact_ip(self.current_chat_id, self.current_chat_ip)
         if not target_ip:
-            eel.show_notification("שגיאה", "לא נמצאה כתובת IP תקינה לאיש הקשר")
+            ui.show_notification("שגיאה", "לא נמצאה כתובת IP תקינה לאיש הקשר")
             return None
-        target_port = self._resolve_contact_port(self.current_chat_id, target_ip, self.current_chat_port)
+        target_port = self._resolve_contact_port(self.current_chat_id, target_ip)
         self.current_chat_ip = target_ip
         self.current_chat_port = target_port
         return target_ip, target_port
@@ -659,86 +682,92 @@ class ChatApp:
             self._enqueue_transfer(self.current_chat_id, target[0], 'folder', folder_path)
         return folder_path
 
-    # --- גרירת קבצים מהממשק: מגיעה בחלקים קטנים, כך שגם קבצים גדולים לא נטענים לזיכרון ---
-    def drop_begin(self, contact_id, kind, name):
-        """פותח העברה של קובץ/תיקייה שנגררו. מחזיר מזהה העברה או None."""
+    # --- גרירת קבצים מהממשק (ראה drop_server.py) ---
+    def drop_begin(self, contact_id, kind, name, total=0):
+        """פותח העברה של קובץ/תיקייה שנגררו. מחזיר {id, url} או None."""
         if kind not in ('file', 'folder') or not contact_id:
             return None
-        if not self._find_contact(contact_id=contact_id):
-            eel.show_notification("שגיאה", "אין כתובת IP עבור איש הקשר שנבחר")
+        contact = self._find_contact(contact_id=contact_id)
+        if not contact:
+            ui.show_notification("שגיאה", "אין כתובת IP עבור איש הקשר שנבחר")
+            return None
+        total = int(total or 0)
+        if total > MAX_TRANSFER_BYTES:
+            ui.show_notification("שגיאה", "הקובץ גדול מדי (מעל 100GB)")
             return None
         safe_name = sanitize_filename(name, 'folder' if kind == 'folder' else 'file')
         session_id = uuid.uuid4().hex
-        session_dir = os.path.join(self.drop_dir, session_id)
-        os.makedirs(session_dir, exist_ok=True)
-        root_path = os.path.join(session_dir, safe_name)
+        session = {"contact_id": contact_id, "kind": kind, "name": safe_name, "dir": None, "root": None}
         if kind == 'folder':
-            os.makedirs(root_path, exist_ok=True)
+            session["dir"] = os.path.join(self.drop_dir, session_id)
+            session["root"] = os.path.join(session["dir"], safe_name)
+            os.makedirs(session["root"], exist_ok=True)
+            if total + DISK_RESERVE_BYTES > shutil.disk_usage(self.drop_dir).free:
+                shutil.rmtree(session["dir"], ignore_errors=True)
+                ui.show_notification("שגיאה", "אין מספיק מקום בדיסק להכנת התיקייה. נסה דרך כפתור 'שלח תיקייה'")
+                return None
+        session["transfer"] = self.sock.transfers.create('send', safe_name, contact['name'], total)
         with self._drops_lock:
-            self._drops[session_id] = {"contact_id": contact_id, "kind": kind, "dir": session_dir,
-                                       "root": root_path, "bytes": 0}
-        return session_id
+            self._drops[session_id] = session
+        return {"id": session_id, "url": self.drop_server.url}
 
-    def drop_chunk(self, session_id, rel_path, base64_data, offset=0):
-        """מוסיף חלק לקובץ בתוך העברה פתוחה. rel_path — נתיב יחסי בתוך התיקייה."""
+    def receive_drop(self, session_id, rel_path, reader, size):
+        """תוכן של קובץ אחד מתוך גרירה. קובץ בודד מוזרם ליעד; תיקייה נאספת עד drop_finish."""
         with self._drops_lock:
             session = self._drops.get(session_id)
+            if session and session["kind"] == 'file':
+                del self._drops[session_id]
         if not session:
             return False
+        if session["kind"] == 'file':
+            contact = self._find_contact(contact_id=session["contact_id"])
+            job = self._enqueue_transfer(session["contact_id"], contact['ip'] if contact else None, 'file',
+                                         session["name"], source=ReaderSource(reader, size),
+                                         transfer=session["transfer"])
+            job.finished.wait()
+            return job.ok
+
+        target = self._drop_target(session["root"], rel_path)
+        if not target:
+            return False
+        transfer = session["transfer"]
         try:
-            data = base64.b64decode(base64_data or '', validate=True)
-        except Exception:
-            return False
-        if len(data) > DROP_MAX_CHUNK_BYTES:
-            return False
-        session["bytes"] += len(data)
-        if session["bytes"] > MAX_TRANSFER_BYTES:
-            eel.show_notification("שגיאה", "הקובץ גדול מדי (מעל 5GB)")
+            if transfer.state == 'queued':
+                transfer.set_state('preparing')
+            os.makedirs(long_path(os.path.dirname(target)), exist_ok=True)
+            with open(long_path(target), 'wb') as f:
+                for data in ReaderSource(reader, size).chunks():
+                    f.write(data)
+                    transfer.advance(len(data))
+            return True
+        except Exception as exc:
+            print(f"[Drop] {exc!r}")
             return False
 
-        if session["kind"] == 'file':
-            target = session["root"]
-        else:
-            parts = [p for p in str(rel_path or '').replace('\\', '/').split('/') if p and p not in ('.', '..')]
-            if len(parts) > 1:
-                parts = parts[1:]  # הרכיב הראשון הוא שם התיקייה עצמה
-            parts = [sanitize_filename(p, '_') for p in parts]
-            if not parts:
-                return False
-            target = os.path.join(session["root"], *parts)
-            real_root = os.path.realpath(session["root"])
-            if not os.path.realpath(target).startswith(real_root + os.sep):
-                return False
-            os.makedirs(os.path.dirname(target), exist_ok=True)
-        try:
-            with open(target, 'wb' if int(offset or 0) == 0 else 'ab') as f:
-                f.write(data)
-        except OSError as exc:
-            eel.show_notification("שגיאה", f"שגיאת כתיבה לקובץ: {exc}")
-            return False
-        return True
+    @staticmethod
+    def _drop_target(root, rel_path):
+        parts = [p for p in str(rel_path or '').replace('\\', '/').split('/') if p and p not in ('.', '..')]
+        parts = [sanitize_filename(p, '_') for p in parts[1:]]     # הרכיב הראשון הוא שם התיקייה עצמה
+        return os.path.join(root, *parts) if parts else None
 
     def drop_finish(self, session_id):
-        """סוגר העברה שנגררה ושולח אותה. הקבצים הזמניים נמחקים אחרי השליחה."""
+        """כל קובצי התיקייה הגיעו — שולחים. הקבצים הזמניים נמחקים אחרי השליחה."""
         with self._drops_lock:
             session = self._drops.pop(session_id, None)
         if not session:
             return False
-        if session["kind"] == 'file' and not os.path.exists(session["root"]):
-            open(session["root"], 'wb').close()  # קובץ ריק
         contact = self._find_contact(contact_id=session["contact_id"])
-        if not contact:
-            shutil.rmtree(session["dir"], ignore_errors=True)
-            return False
-        self._enqueue_transfer(session["contact_id"], contact['ip'], session["kind"], session["root"],
-                               cleanup_path=session["dir"])
+        self._enqueue_transfer(session["contact_id"], contact['ip'] if contact else None, session["kind"],
+                               session["root"], cleanup_path=session["dir"], transfer=session["transfer"])
         return True
 
     def drop_abort(self, session_id):
         with self._drops_lock:
             session = self._drops.pop(session_id, None)
         if session:
-            shutil.rmtree(session["dir"], ignore_errors=True)
+            session["transfer"].finish(False, "לא ניתן לקרוא את אחד הקבצים שנגררו")
+            if session["dir"]:
+                ui.run_blocking(self._remove_temp, session["dir"])
         return True
 
     def send_ping(self):
@@ -756,7 +785,7 @@ class ChatApp:
             ok = self.sock.send_data(target[0], msg_type, body, self.my_id, self.my_name, port=target[1],
                                      auth=self._auth_for(contact_id), extra=self._extra_for(contact_id))
             if not ok:
-                self._notify_send_failure(target[0])
+                self._notify_send_failure()
         threading.Thread(target=worker, daemon=True).start()
         return True
 
@@ -785,7 +814,7 @@ class ChatApp:
             if self.discovery:
                 self.discovery.set_name(self.my_name)
             self._push_my_name()
-            eel.show_notification("עודכן", "שם המחשב נשמר ושודר לרשת")
+            ui.show_notification("עודכן", "שם המחשב נשמר ושודר לרשת")
         return self.my_name
 
     # ------------------------- נקודה חמה + QR -------------------------
@@ -834,7 +863,7 @@ class ChatApp:
             if not isinstance(data, dict):
                 raise ValueError
         except Exception:
-            eel.show_notification("שגיאה", "ברקוד לא תקין")
+            ui.show_notification("שגיאה", "ברקוד לא תקין")
             return False
 
         peer_id = data.get("id")
@@ -855,16 +884,16 @@ class ChatApp:
             # QR נסרק פיזית מהמסך של המחשב השני — זה מקור אמין לכתובת שלו
             self.db.add_or_update_contact(peer_id, peer_name, peer_ip, port=peer_port)
             self._push_contacts()
-            eel.show_notification("נוסף איש קשר", f"'{peer_name}' נוסף מהברקוד")
+            ui.show_notification("נוסף איש קשר", f"'{peer_name}' נוסף מהברקוד")
             # היכרות אחרי שהחיבור לרשת הספיק לעלות
             threading.Timer(6.0, lambda: self._send_hello(peer_id, want_reply=True, force=True)).start()
             return True
-        eel.show_notification("שגיאה", "בברקוד חסרים פרטי חיבור")
+        ui.show_notification("שגיאה", "בברקוד חסרים פרטי חיבור")
         return False
 
     def _connect_wifi_thread(self, ssid, key):
         success, message = self.net.connect_to_wifi(ssid, key)
-        eel.show_notification("נקודה חמה" if success else "שגיאת התחברות", message)
+        ui.show_notification("נקודה חמה" if success else "שגיאת התחברות", message)
 
     # ------------------------- שיתוף בדפדפן (לחברים ללא התוכנה) -------------------------
     def web_share_status(self):
@@ -876,14 +905,14 @@ class ChatApp:
     def web_share_start(self):
         port = self.web_share.start()
         if not port:
-            eel.show_notification("שגיאה", "לא ניתן להפעיל את שרת השיתוף")
+            ui.show_notification("שגיאה", "לא ניתן להפעיל את שרת השיתוף")
         else:
-            eel.show_notification("שיתוף פעיל", "חברים יכולים להיכנס לכתובת שמוצגת (או לסרוק את הברקוד)")
+            ui.show_notification("שיתוף פעיל", "חברים יכולים להיכנס לכתובת שמוצגת (או לסרוק את הברקוד)")
         return self.web_share_status()
 
     def web_share_stop(self):
-        self.web_share.stop()
-        eel.show_notification("שיתוף הופסק", "שרת ההורדות נסגר")
+        ui.run_blocking(self.web_share.stop)
+        ui.show_notification("שיתוף הופסק", "שרת ההורדות נסגר")
         return self.web_share_status()
 
     def web_share_add_file(self):
@@ -892,16 +921,16 @@ class ChatApp:
             if self.web_share.add_file(path):
                 added += 1
         if added:
-            eel.show_notification("נוסף לשיתוף", f"נוספו {added} קבצים לשיתוף בדפדפן")
+            ui.show_notification("נוסף לשיתוף", f"נוספו {added} קבצים לשיתוף בדפדפן")
         return self.web_share_status()
 
     def web_share_add_folder(self):
         folder_path = self._ask_directory("בחר תיקייה לשיתוף בדפדפן")
         if folder_path:
-            if self.web_share.add_folder(folder_path):
-                eel.show_notification("נוסף לשיתוף", "התיקייה נדחסה ונוספה לשיתוף")
+            if ui.run_blocking(self.web_share.add_folder, folder_path):
+                ui.show_notification("נוסף לשיתוף", "התיקייה נוספה, והיא תרד אצל החבר כקובץ ZIP")
             else:
-                eel.show_notification("שגיאה", "לא ניתן להוסיף את התיקייה")
+                ui.show_notification("שגיאה", "לא ניתן להוסיף את התיקייה")
         return self.web_share_status()
 
     def web_share_remove(self, item_id):
@@ -911,8 +940,8 @@ class ChatApp:
     def _on_browser_upload(self, record):
         try:
             name = record.get("name", "קובץ")
-            eel.show_notification("התקבל קובץ מהדפדפן", f"'{name}' נשמר ומופיע בשיתוף")
-            eel.web_share_refresh()
+            ui.show_notification("התקבל קובץ מהדפדפן", f"'{name}' נשמר ומופיע בשיתוף")
+            ui.web_share_refresh()
         except Exception:
             pass
 
@@ -921,7 +950,7 @@ class ChatApp:
         if record:
             self.open_file(record["path"])
         else:
-            eel.show_notification("שגיאה", "הקובץ לא נמצא")
+            ui.show_notification("שגיאה", "הקובץ לא נמצא")
         return self.web_share_status()
 
     def web_share_locate_upload(self, upload_id):
@@ -929,7 +958,7 @@ class ChatApp:
         if record:
             self.open_folder(record["path"])
         else:
-            eel.show_notification("שגיאה", "הקובץ לא נמצא")
+            ui.show_notification("שגיאה", "הקובץ לא נמצא")
         return self.web_share_status()
 
     def web_share_remove_upload(self, upload_id, delete_file=False):
@@ -941,34 +970,34 @@ class ChatApp:
         """מעביר קובץ/תיקייה שהתקבלו מ-staging אל תיקיית השמירה שהוגדרה."""
         record = self.db.get_received_file(message_id)
         if not record:
-            eel.show_notification("שגיאה", "לא נמצא קובץ לשמירה")
+            ui.show_notification("שגיאה", "לא נמצא קובץ לשמירה")
             return False
         if record["saved"]:
-            eel.show_notification("כבר נשמר", "הקובץ כבר נשמר")
+            ui.show_notification("כבר נשמר", "הקובץ כבר נשמר")
             return True
 
         temp_path = record["temp_path"]
         if not temp_path or not os.path.exists(temp_path):
-            eel.show_notification("שגיאה", "הקובץ המקורי לא נמצא")
+            ui.show_notification("שגיאה", "הקובץ המקורי לא נמצא")
             return False
 
         download_dir = self.settings.get("download_dir") or self._default_download_dir()
         try:
             os.makedirs(download_dir, exist_ok=True)
         except Exception as exc:
-            eel.show_notification("שגיאה", f"לא ניתן ליצור את תיקיית השמירה: {exc}")
+            ui.show_notification("שגיאה", f"לא ניתן ליצור את תיקיית השמירה: {exc}")
             return False
 
         dest = unique_path(download_dir, os.path.basename(os.path.normpath(temp_path)))
         try:
-            shutil.move(temp_path, dest)
+            ui.run_blocking(shutil.move, long_path(temp_path), long_path(dest))   # בין כוננים זו העתקה מלאה
         except Exception as exc:
-            eel.show_notification("שגיאה", f"שמירה נכשלה: {exc}")
+            ui.show_notification("שגיאה", f"שמירה נכשלה: {exc}")
             return False
 
         self.db.mark_received_file_saved(message_id, dest)
         self._push_chat()
-        eel.show_notification("נשמר", f"הקובץ נשמר אל: {dest}")
+        ui.show_notification("נשמר", f"הקובץ נשמר אל: {dest}")
         return True
 
     @staticmethod
@@ -1023,9 +1052,9 @@ class ChatApp:
                     targets.append(target_ip)
         reached = self._parallel_ping(targets)
         if reached:
-            eel.show_notification("סריקה הושלמה", f"נמצאו {len(reached)} מכשירים פעילים ברשת")
+            ui.show_notification("סריקה הושלמה", f"נמצאו {len(reached)} מכשירים פעילים ברשת")
         else:
-            eel.show_notification("סריקה הושלמה", "לא נמצאו מכשירים פעילים בשכבת הרשת")
+            ui.show_notification("סריקה הושלמה", "לא נמצאו מכשירים פעילים בשכבת הרשת")
 
     def _arp_hotspot_ips(self):
         """קורא את טבלת ה-ARP ומחזיר כתובות בתת-רשת של הנקודה החמה (192.168.137.*) + כל תת-רשת מקומית."""
@@ -1052,9 +1081,9 @@ class ChatApp:
         my_ips = set(self._local_ipv4s())
         reached = self._parallel_ping([ip for ip in targets if ip not in my_ips])
         if reached:
-            eel.show_notification("רענון הושלם", f"{len(reached)} מכשירים מחוברים לנקודה החמה")
+            ui.show_notification("רענון הושלם", f"{len(reached)} מכשירים מחוברים לנקודה החמה")
         else:
-            eel.show_notification("רענון הושלם", "לא נמצאו מכשירים מחוברים כרגע")
+            ui.show_notification("רענון הושלם", "לא נמצאו מכשירים מחוברים כרגע")
 
     # ------------------------- פתיחת קבצים וקישורים -------------------------
     def open_link(self, content):
@@ -1086,7 +1115,7 @@ class ChatApp:
 
     def open_file(self, content):
         if not content or not os.path.exists(content):
-            eel.show_notification("שגיאה", f"הקובץ לא נמצא בנתיב: {content}")
+            ui.show_notification("שגיאה", f"הקובץ לא נמצא בנתיב: {content}")
             return
         if os.path.isfile(content) and os.path.splitext(content)[1].lower() in DANGEROUS_EXTENSIONS:
             if not self._confirm_dangerous(content):
@@ -1098,7 +1127,7 @@ class ChatApp:
                 subprocess.run(['xdg-open', content], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                stderr=subprocess.PIPE, check=False)
         except Exception as exc:
-            eel.show_notification("שגיאה", f"לא ניתן לפתוח את הקובץ: {exc}")
+            ui.show_notification("שגיאה", f"לא ניתן לפתוח את הקובץ: {exc}")
 
     def open_folder(self, content):
         if content and os.path.exists(content):
@@ -1107,9 +1136,9 @@ class ChatApp:
                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                stderr=subprocess.PIPE, check=False)
             except Exception as exc:
-                eel.show_notification("שגיאה", f"לא ניתן לפתוח את התיקייה: {exc}")
+                ui.show_notification("שגיאה", f"לא ניתן לפתוח את התיקייה: {exc}")
         else:
-            eel.show_notification("שגיאה", f"התיקייה לא נמצאת בנתיב: {content}")
+            ui.show_notification("שגיאה", f"התיקייה לא נמצאת בנתיב: {content}")
 
     # ------------------------- דיאלוגים -------------------------
     @staticmethod
@@ -1144,85 +1173,89 @@ class ChatApp:
             mode, msg = loop.run_until_complete(self.net.initialize_network())
         finally:
             loop.close()
-        self._push_status(f"[{mode}] {msg}", "success" if mode != "NONE" else "error")
+        if mode != "NONE":
+            self._push_status(f"נקודה חמה פעילה: {self.net.active_ssid}", "success")
+        else:
+            self._push_status(msg, "error")
 
     # ------------------------- שליחה בפועל -------------------------
-    def _enqueue_transfer(self, target_id, target_ip, msg_type, content, cleanup_path=None):
-        self._transfer_queue.put((target_id, target_ip, msg_type, content, cleanup_path))
+    def _enqueue_transfer(self, target_id, target_ip, msg_type, content, cleanup_path=None, transfer=None, source=None):
+        if transfer is None:
+            contact = self._find_contact(contact_id=target_id)
+            transfer = self.sock.transfers.create('send', os.path.basename(os.path.normpath(content)),
+                                                  contact['name'] if contact else target_ip)
+        job = Job(target_id, target_ip, msg_type, content, transfer, cleanup_path, source)
+        self._transfer_queue.put(job)
+        return job
 
     def _transfer_worker(self):
         while True:
-            item = self._transfer_queue.get()
-            if item is None:
+            job = self._transfer_queue.get()
+            if job is None:
                 return
-            target_id, target_ip, msg_type, content, cleanup_path = item
             try:
-                self._send_and_save(target_id, target_ip, msg_type, content, cleanup_path=cleanup_path)
+                job.ok = self._send_and_save(job.target_id, job.target_ip, job.msg_type, job.content,
+                                             cleanup_path=job.cleanup_path, transfer=job.transfer, source=job.source)
             except Exception as exc:
-                print(f"[Transfer] error: {exc}")
+                print(f"[Transfer] error: {exc!r}")
+                job.transfer.finish(False, 'השליחה נכשלה')
+            finally:
+                job.finished.set()
 
-    def _notify_send_failure(self, target_ip):
-        if self.sock.last_send_error == 'rejected':
-            eel.show_notification("ההודעה נדחתה",
-                                  f"המחשב בכתובת {target_ip} סירב לקבל. ייתכן שזה מחשב אחר שקיבל את הכתובת, "
-                                  f"או שאחד הצדדים הותקן מחדש ('אפס אבטחה').")
-        else:
-            eel.show_notification("שגיאת תקשורת", f"לא ניתן להתחבר למחשב בכתובת {target_ip}")
+    def _notify_send_failure(self):
+        error = self.sock.last_send_error
+        if error != 'cancelled':
+            ui.show_notification("השליחה נכשלה", SEND_ERRORS.get(error, "שגיאה לא ידועה"))
 
-    def _send_and_save(self, target_id, target_ip, msg_type, content, cleanup_path=None, cleanup_source=False):
-        if msg_type == 'folder' and self._is_legacy_android(target_id):
-            return self._send_folder_as_zip_file(target_id, target_ip, content, cleanup_path, cleanup_source)
-        metadata = None
-        if msg_type == 'folder':
-            metadata = {'folder_name': os.path.basename(os.path.normpath(content))}
-        if msg_type in ('file', 'folder'):
-            eel.update_transfer_status("⬆️ שולח...", 0)
-
-        target_port = self._resolve_contact_port(target_id, target_ip, self.current_chat_port)
-        success = self.sock.send_data(target_ip, msg_type, content, self.my_id, self.my_name, metadata=metadata,
-                                      port=target_port, auth=self._auth_for(target_id), extra=self._extra_for(target_id))
-        temporary = bool(cleanup_path) or cleanup_source
-        if success:
-            # לקבצים שנגררו — לא נשמר עותק בצד השולח, לכן נשמר רק השם בהיסטוריה
-            stored_content = os.path.basename(os.path.normpath(content)) if temporary else content
-            self.db.save_message(target_id, True, msg_type, stored_content)
-            self._push_chat()
-        else:
-            eel.update_transfer_status("", 100)
-            self._notify_send_failure(target_ip)
-
-        if cleanup_path:
-            self._remove_temp(cleanup_path)
-        elif cleanup_source:
-            self._remove_temp(content)
-
-    def _send_folder_as_zip_file(self, target_id, target_ip, folder, cleanup_path, cleanup_source):
-        """
-        האפליקציה הנוכחית לאנדרואיד מטפלת בכל סוג שאינו 'file' כטקסט — תיקייה הייתה
-        נטענת כולה לזיכרון וקורסת. לכן שולחים לה את התיקייה כקובץ zip רגיל.
-        """
-        folder_name = os.path.basename(os.path.normpath(folder))
-        archive = None
+    def _send_and_save(self, target_id, target_ip, msg_type, content, cleanup_path=None, transfer=None, source=None):
         try:
-            eel.update_transfer_status("⬆️ דוחס...", 0)
-            archive = self.sock._create_zip_archive(folder)
-            ok = self.sock.send_data(target_ip, 'file', archive, self.my_id, self.my_name,
-                                     metadata={'filename': f"{folder_name}.zip"},
-                                     port=self._resolve_contact_port(target_id, target_ip, self.current_chat_port),
-                                     auth=self._auth_for(target_id), extra=self._extra_for(target_id))
-            if ok:
-                self.db.save_message(target_id, True, 'folder', folder if not (cleanup_path or cleanup_source) else folder_name)
-                self._push_chat()
-            else:
-                eel.update_transfer_status("", 100)
-                self._notify_send_failure(target_ip)
+            return self._send_and_save_inner(target_id, target_ip, msg_type, content, bool(cleanup_path or source),
+                                             transfer, source)
         finally:
-            if archive:
-                self._remove_temp(archive)
-            if cleanup_path:
-                self._remove_temp(cleanup_path)
-            elif cleanup_source:
-                self._remove_temp(folder)
+            self._remove_temp(cleanup_path)
+
+    def _send_and_save_inner(self, target_id, target_ip, msg_type, content, temporary, transfer, source):
+        # הכתובת אולי השתנתה בזמן שההעברה חיכתה בתור
+        target_ip = self._resolve_contact_ip(target_id, target_ip)
+        wire_type, metadata = msg_type, None
+        if msg_type in ('file', 'folder'):
+            name = os.path.basename(os.path.normpath(content))
+            if transfer is None:
+                transfer = self.sock.transfers.create('send', name, target_ip)
+            if msg_type == 'file':
+                metadata = {'filename': name}
+            else:
+                metadata = {'folder_name': name}
+                if os.path.isdir(content):
+                    try:
+                        transfer.set_state('preparing', total=0, reset=True)
+                        source = FolderSource(content, on_scan=transfer.check)
+                    except TransferCancelled:
+                        transfer.finish(False)
+                        return False
+                if self._is_legacy_android(target_id):
+                    # האפליקציה הישנה לאנדרואיד מטפלת בכל סוג שאינו 'file' כטקסט
+                    wire_type, metadata = 'file', {'filename': f"{name}.zip"}
+
+        ok = self.sock.send_data(target_ip, wire_type, content, self.my_id, self.my_name, metadata=metadata,
+                                 port=self._resolve_contact_port(target_id, target_ip),
+                                 auth=self._auth_for(target_id), extra=self._extra_for(target_id),
+                                 transfer=transfer, source=source, expect_ack=self._supports_hello(target_id))
+        if ok:
+            # לקבצים שנגררו לא נשמר עותק בצד השולח, לכן נשמר רק השם בהיסטוריה
+            stored = os.path.basename(os.path.normpath(content)) if temporary else content
+            self.db.save_message(target_id, True, msg_type, stored)
+            self._push_chat()
+            skipped = list(source.skipped) if source else []
+            if skipped:
+                shown = ', '.join(skipped[:3]) + (' ועוד' if len(skipped) > 3 else '')
+                ui.show_notification("התיקייה נשלחה חלקית",
+                                     f"{len(skipped)} קבצים דולגו כי הם נעולים או חסומים לקריאה: {shown}")
+        else:
+            self._notify_send_failure()
+            if transfer is None:
+                ui.restore_message(content)     # שהטקסט שהוקלד לא יאבד
+        return ok
 
     @staticmethod
     def _remove_temp(path):
@@ -1230,7 +1263,7 @@ class ChatApp:
             if not path or not os.path.exists(path):
                 return
             if os.path.isdir(path):
-                shutil.rmtree(path, ignore_errors=True)
+                shutil.rmtree(long_path(path), ignore_errors=True)
             else:
                 os.remove(path)
         except OSError:
@@ -1254,6 +1287,7 @@ class ChatApp:
         steps = [
             self._cleanup_unsaved_files,
             self.web_share.stop,
+            self.drop_server.stop,
             lambda: self.discovery and self.discovery.stop(),
             self.sock.stop_server,
             lambda: shutil.rmtree(self.drop_dir, ignore_errors=True),
@@ -1288,30 +1322,54 @@ def _make_close_callback(app):
     return on_window_closed
 
 
-if __name__ == "__main__":
-    # אין יותר בקשת הרשאות מנהל בהפעלה: רק הפעלת נקודה חמה דרך netsh מבקשת UAC, ורק אם צריך.
-    app = ChatApp()
-    atexit.register(app.on_close)
-    eel_port = ChatApp._find_free_port(start_port=8000, max_attempts=20, host='127.0.0.1') or 8000
-
+def _find_web_dir():
     base_dir = os.path.dirname(os.path.abspath(__file__))
-    candidates = []
+    candidates = [os.path.join(base_dir, 'web')]
     if getattr(sys, 'frozen', False):
-        candidates.append(os.path.join(sys._MEIPASS, 'web'))
-        candidates.append(os.path.join(os.path.dirname(sys.executable), 'web'))
-    candidates.append(os.path.join(base_dir, 'web'))
-    candidates.append(os.path.join(base_dir, 'dist', 'web'))
+        candidates = [os.path.join(sys._MEIPASS, 'web'), os.path.join(os.path.dirname(sys.executable), 'web')]
+    return next((c for c in candidates if os.path.isfile(os.path.join(c, 'index.html'))), None)
 
-    web_dir = next((c for c in candidates if os.path.isfile(os.path.join(c, 'index.html'))), None)
+
+def _guarded_server(port):
+    """
+    שרת הממשק מקבל פניות רק מהחלון של התוכנה. בלי הבדיקה, כל אתר שנפתח בדפדפן באותו
+    מחשב היה יכול להתחבר ל-websocket המקומי ולהפעיל פעולות (למשל שליחת קובץ מהדיסק).
+    """
+    import bottle
+    hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+    server = bottle.Bottle()
+
+    @server.hook('before_request')
+    def check_origin():
+        origin = bottle.request.get_header('Origin')
+        if bottle.request.get_header('Host') not in hosts or \
+                (origin and origin.split('://', 1)[-1] not in hosts) or \
+                (bottle.request.path == '/eel' and not origin):
+            raise bottle.HTTPResponse('Forbidden', status=403)
+    return server
+
+
+def _browser_mode():
+    """Chrome אם מותקן, אחרת Edge (קיים בכל Windows 10/11)."""
+    try:
+        from eel import chrome
+        if chrome.find_path():
+            return 'chrome'
+    except Exception:
+        pass
+    return 'edge' if os.name == 'nt' else 'chrome'
+
+
+def run(app, port=None, mode=None):
+    web_dir = _find_web_dir()
     if not web_dir:
         print("[Main] web/index.html not found")
         sys.exit(1)
     eel.init(web_dir)
-
     for func in (
         app.on_page_ready, app.get_contacts, app.get_my_name, app.select_contact, app.add_contact,
         app.rename_contact, app.reset_contact_security, app.send_text, app.trigger_file_dialog,
-        app.trigger_folder_dialog, app.drop_begin, app.drop_chunk, app.drop_finish, app.drop_abort,
+        app.trigger_folder_dialog, app.drop_begin, app.drop_finish, app.drop_abort, app.cancel_transfer,
         app.send_ping, app.start_network, app.change_my_name, app.scan_hotspot_devices, app.open_link,
         app.open_file, app.open_folder, app.get_settings, app.set_settings, app.choose_download_dir,
         app.set_my_name, app.get_hotspot_info, app.connect_from_qr, app.save_received_file,
@@ -1320,9 +1378,18 @@ if __name__ == "__main__":
         app.web_share_locate_upload, app.web_share_remove_upload,
     ):
         eel.expose(func)
-
+    port = port or ChatApp._find_free_port(start_port=8000, max_attempts=20, host='127.0.0.1') or 8000
+    ui.start()
     try:
-        eel.start('index.html', size=(1280, 820), port=eel_port, host="127.0.0.1",
+        eel.start('index.html', size=(1280, 820), port=port, host="127.0.0.1",
+                  mode=_browser_mode() if mode is None else mode, app=_guarded_server(port),
                   close_callback=_make_close_callback(app))
     finally:
         app.on_close()
+
+
+if __name__ == "__main__":
+    # אין יותר בקשת הרשאות מנהל בהפעלה: רק הפעלת נקודה חמה דרך netsh מבקשת UAC, ורק אם צריך.
+    chat_app = ChatApp()
+    atexit.register(chat_app.on_close)
+    run(chat_app)

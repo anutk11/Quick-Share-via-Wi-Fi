@@ -184,10 +184,20 @@
         .send-btn:hover { filter: brightness(1.1); color: #fff; }
 
         /* סטטוס העברה */
-        .progress-container { position: absolute; bottom: 90px; left: 30px; right: 30px; background: var(--glass-bg); padding: 15px; border-radius: 12px; border: 1px solid var(--glass-border); display: none; }
-        .progress-text { font-size: 14px; margin-bottom: 8px; color: var(--primary); font-weight: 600; }
-        .progress-bar-bg { width: 100%; height: 6px; background: var(--input-bg); border-radius: 3px; overflow: hidden; }
-        .progress-bar-fill { height: 100%; background: linear-gradient(90deg, var(--primary), var(--secondary)); width: 0%; transition: width 0.2s; }
+        #transfers { flex: none; max-height: 40%; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; padding: 0 20px; }
+        #transfers:not(:empty) { padding-top: 10px; padding-bottom: 10px; }
+        .transfer { background: var(--glass-bg); padding: 12px 14px; border-radius: 12px; border: 1px solid var(--glass-border); }
+        .transfer-head { display: flex; align-items: center; gap: 10px; font-size: 14px; font-weight: 600; }
+        .transfer-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .transfer-info { font-size: 13px; color: var(--text-muted); margin-top: 6px; font-variant-numeric: tabular-nums; }
+        .transfer.done .transfer-info { color: #34d399; }
+        .transfer.failed .transfer-info { color: #f87171; }
+        .transfer-close { background: none; border: none; color: var(--text-muted); font-size: 13px; font-family: inherit; cursor: pointer; padding: 4px 8px; border-radius: 6px; }
+        .transfer-close:hover { background: var(--input-bg); color: var(--text-main); }
+        .transfer-track { width: 100%; height: 6px; background: var(--input-bg); border-radius: 3px; overflow: hidden; margin-top: 8px; }
+        .transfer-fill { height: 100%; background: linear-gradient(90deg, var(--primary), var(--secondary)); width: 0%; transition: width 0.25s linear; }
+        .transfer-fill.busy { width: 30%; animation: transfer-busy 1.2s ease-in-out infinite alternate; }
+        @keyframes transfer-busy { from { margin-right: 0; } to { margin-right: 70%; } }
 
         /* סנאקבר להתראות */
         #snackbar { visibility: hidden; min-width: 250px; background-color: var(--primary); color: #000; text-align: center; border-radius: 10px; padding: 16px; position: fixed; z-index: 100; left: 50%; bottom: 30px; font-weight: 600; font-size: 15px; transform: translateX(-50%); box-shadow: var(--shadow-lg); }
@@ -285,10 +295,7 @@
             <div class="chat-messages" id="chat-messages">
                 </div>
 
-            <div class="progress-container" id="progress-container">
-                <div class="progress-text" id="progress-text">שולח קובץ... 0%</div>
-                <div class="progress-bar-bg"><div class="progress-bar-fill" id="progress-bar"></div></div>
-            </div>
+            <div id="transfers"></div>
 
             <div class="input-area">
                 <input type="text" class="text-input" id="msg-input" placeholder="הקלד הודעה או קישור..." onkeypress="handleEnter(event)">
@@ -336,11 +343,11 @@
 
             <div class="form-row">
                 <label>נקודה חמה — שם רשת (SSID)</label>
-                <input type="text" id="set-ssid" placeholder="ברירת מחדל: YeshivaConnect">
+                <input type="text" id="set-ssid" placeholder="עד 32 אותיות וספרות">
             </div>
             <div class="form-row">
                 <label>נקודה חמה — סיסמה</label>
-                <input type="text" id="set-key" placeholder="ברירת מחדל: Yeshiva123">
+                <input type="text" id="set-key" placeholder="8 עד 63 אותיות באנגלית וספרות">
             </div>
 
             <div class="toggle-row">
@@ -443,6 +450,8 @@
             const badge = document.getElementById('net-status');
             badge.innerText = status;
             badge.style.color = type === 'error' ? '#f87171' : (type === 'success' ? '#34d399' : '#fcd34d');
+            // פרטי הרשת והברקוד משתנים כשהנקודה החמה עולה
+            if (type !== 'idle' && document.getElementById('hotspot-modal').classList.contains('active')) openHotspotModal();
         }
 
         eel.expose(update_contacts_from_backend);
@@ -455,19 +464,85 @@
             renderChat(history);
         }
 
-        eel.expose(update_transfer_status);
-        function update_transfer_status(text, percent) {
-            const container = document.getElementById('progress-container');
-            if (!text || percent >= 100) {
-                container.style.display = 'none';
-            } else {
-                container.style.display = 'block';
-                document.getElementById('progress-text').innerText = text;
-                document.getElementById('progress-bar').style.width = percent + '%';
-            }
+// --- העברות: שורה לכל העברה, עם כמות, מהירות, זמן שנותר וביטול ---
+        const activeTransfers = new Set();
+        const BUSY_TEXT = {
+            queued: 'ממתין בתור', preparing: 'מכין את הקבצים...', connecting: 'מתחבר...'
+        };
+
+        function humanSize(n) {
+            const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+            let i = 0;
+            while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
+            // תווי בידוד: בלעדיהם המספר והיחידה מתהפכים בתוך משפט בעברית
+            return '\u2066' + (i === 0 ? n : n.toFixed(1)) + ' ' + units[i] + '\u2069';
         }
 
-        eel.expose(update_my_name);
+        function humanTime(sec) {
+            if (sec < 60) return sec + ' שניות';
+            if (sec < 3600) return Math.round(sec / 60) + ' דקות';
+            return (sec / 3600).toFixed(1) + ' שעות';
+        }
+
+        function transferInfo(t) {
+            if (t.state === 'done') return t.direction === 'send' ? '✅ נשלח' : '✅ התקבל';
+            if (t.state === 'failed') return '⚠️ ' + (t.error || 'ההעברה נכשלה');
+            if (t.state === 'cancelled') return 'ההעברה בוטלה';
+            if (t.state === 'finishing') return t.direction === 'send' ? 'ממתין שהצד השני יסיים לשמור...' : 'שומר...';
+            if (t.state === 'preparing' && t.total) return 'מכין את הקבצים: ' + humanSize(t.done) + ' מתוך ' + humanSize(t.total);
+            if (BUSY_TEXT[t.state]) return BUSY_TEXT[t.state];
+            const parts = [];
+            if (t.total) parts.push(Math.floor(t.done / t.total * 100) + '%');
+            parts.push(humanSize(t.done) + ' מתוך ' + humanSize(t.total));
+            if (t.speed) parts.push(humanSize(t.speed) + ' לשנייה');
+            if (t.eta !== null && t.speed) parts.push('נותרו ' + humanTime(t.eta));
+            return parts.join(' · ');
+        }
+
+        eel.expose(update_transfer);
+        function update_transfer(t) {
+            const ended = ['done', 'failed', 'cancelled'].includes(t.state);
+            if (ended) activeTransfers.delete(t.id); else activeTransfers.add(t.id);
+            let row = document.getElementById('transfer-' + t.id);
+            if (!row) {
+                row = document.createElement('div');
+                row.id = 'transfer-' + t.id;
+                row.innerHTML = '<div class="transfer-head"><span class="transfer-name"></span>' +
+                    '<button class="transfer-close"></button></div>' +
+                    '<div class="transfer-info"></div>' +
+                    '<div class="transfer-track"><div class="transfer-fill"></div></div>';
+                document.getElementById('transfers').appendChild(row);
+            }
+            row.className = 'transfer ' + t.state;
+            const name = row.querySelector('.transfer-name');
+            name.textContent = (t.direction === 'send' ? '⬆️ ' : '⬇️ ') + '\u2068' + t.name + '\u2069' +
+                (t.peer ? (t.direction === 'send' ? ' אל ' : ' מאת ') + t.peer : '');
+            name.title = t.name;
+            row.querySelector('.transfer-info').textContent = transferInfo(t);
+            const measured = t.total > 0 && ['sending', 'receiving', 'preparing'].includes(t.state);
+            const fill = row.querySelector('.transfer-fill');
+            fill.classList.toggle('busy', !ended && !measured);
+            fill.style.width = measured ? (t.done / t.total * 100) + '%' : '';
+            row.querySelector('.transfer-track').style.display = ended ? 'none' : '';
+            const close = row.querySelector('.transfer-close');
+            close.textContent = ended ? 'סגור' : 'ביטול';
+            close.onclick = ended ? () => row.remove() : () => { close.disabled = true; eel.cancel_transfer(t.id)(); };
+            close.disabled = false;
+            if (t.state === 'done' || t.state === 'cancelled') setTimeout(() => row.remove(), 5000);
+        }
+
+        // סגירת החלון באמצע העברה קוטעת אותה, ולכן מבקשים אישור
+        window.addEventListener('beforeunload', function(e) {
+            if (activeTransfers.size) { e.preventDefault(); e.returnValue = ''; }
+        });
+
+        eel.expose(restore_message);
+        function restore_message(text) {
+            const input = document.getElementById('msg-input');
+            if (!input.value) input.value = text;
+        }
+
+                eel.expose(update_my_name);
         function update_my_name(name) {
             const badge = document.getElementById('my-name-badge');
             if (badge) {
@@ -480,7 +555,11 @@
             const x = document.getElementById("snackbar");
             x.innerText = title + ": " + msg;
             x.className = "show";
-            setTimeout(function(){ x.className = x.className.replace("show", ""); }, 3000);
+            // הודעה ארוכה נשארת יותר זמן, והודעה חדשה לא נעלמת בגלל הטיימר של הקודמת
+            const duration = Math.min(10000, Math.max(3000, x.innerText.length * 70));
+            x.style.animation = 'fadein 0.5s, fadeout 0.5s ' + (duration - 500) + 'ms forwards';
+            clearTimeout(show_notification.timer);
+            show_notification.timer = setTimeout(function() { x.className = ''; x.style.animation = ''; }, duration);
         }
 
         // --- פונקציות לוגיקה מקומית UI ---
@@ -963,48 +1042,22 @@
             eel.trigger_folder_dialog()();
         }
 
-        // --- גרירה ושחרור: הדפדפן לא חושף נתיב, לכן הקבצים עוברים לפייתון בחלקים קטנים ---
-        const DROP_CHUNK = 4 * 1024 * 1024;
-
-        function readChunkBase64(blob) {
-            return new Promise((resolve, reject) => {
-                const reader = new FileReader();
-                reader.onload = () => {
-                    const result = reader.result;
-                    const comma = result.indexOf(',');
-                    resolve(comma >= 0 ? result.slice(comma + 1) : result);
-                };
-                reader.onerror = () => reject(new Error('FileReader failed'));
-                reader.readAsDataURL(blob);
-            });
-        }
-
+        // --- גרירה ושחרור: התוכן עובר ב-HTTP מקומי, וקובץ בודד מוזרם ישר למחשב השני ---
         // files: [{file, path}] ; kind: 'file' | 'folder' ; name: שם הקובץ/התיקייה
         async function uploadDropped(contactId, kind, name, files) {
-            const sessionId = await eel.drop_begin(contactId, kind, name)();
-            if (!sessionId) return false;
-            const total = files.reduce((sum, f) => sum + f.file.size, 0) || 1;
-            let done = 0;
+            const total = files.reduce((sum, f) => sum + f.file.size, 0);
+            const session = await eel.drop_begin(contactId, kind, name, total)();
+            if (!session) return;
             try {
                 for (const { file, path } of files) {
-                    let offset = 0;
-                    do {
-                        const b64 = await readChunkBase64(file.slice(offset, offset + DROP_CHUNK));
-                        const ok = await eel.drop_chunk(sessionId, path, b64, offset)();
-                        if (!ok) throw new Error('chunk rejected');
-                        const step = Math.min(DROP_CHUNK, file.size - offset);
-                        offset += DROP_CHUNK;
-                        done += Math.max(step, 0);
-                        update_transfer_status('📦 מכין לשליחה: ' + name, Math.min(99, Math.round(done / total * 100)));
-                    } while (offset < file.size);
+                    const url = session.url + '&s=' + session.id + '&p=' + encodeURIComponent(path);
+                    // slice: בלי סוג תוכן מיוחד, כדי שהדפדפן לא ישלח בקשת בדיקה לפני כל קובץ
+                    const reply = await fetch(url, { method: 'POST', body: file.slice(0, file.size, 'text/plain') });
+                    if (!(await reply.json()).ok) throw new Error('rejected');
                 }
-                update_transfer_status('', 100);
-                return await eel.drop_finish(sessionId)();
+                if (kind === 'folder') await eel.drop_finish(session.id)();
             } catch (err) {
-                update_transfer_status('', 100);
-                eel.drop_abort(sessionId)();
-                show_notification('שגיאה', 'לא ניתן לשלוח את "' + name + '"');
-                return false;
+                eel.drop_abort(session.id)();
             }
         }
 

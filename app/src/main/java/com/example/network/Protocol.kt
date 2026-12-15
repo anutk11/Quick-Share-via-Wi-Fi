@@ -39,7 +39,7 @@ object Protocol {
     const val PING_PAYLOAD = "__CHAT_PING_REQ__"
 
     const val MAX_HEADER_BYTES = 1 * 1024 * 1024            // header ולהודעות טקסט
-    const val MAX_TRANSFER_BYTES = 5L * 1024 * 1024 * 1024  // קובץ/תיקייה בודדים
+    const val MAX_TRANSFER_BYTES = 100L * 1024 * 1024 * 1024  // קובץ/תיקייה בודדים
     const val ACK_OK: Int = 1
     const val ACK_REJECTED: Int = 0
 

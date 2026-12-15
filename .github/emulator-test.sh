@@ -8,13 +8,11 @@ PKG=com.yeshivaconnect.quickshare
 adb logcat -c
 adb shell am instrument -w $PKG.test/androidx.test.runner.AndroidJUnitRunner | tee result.txt
 mkdir -p shots
-for n in 1-home 2-approve 3-chat 4-share; do adb exec-out run-as $PKG cat files/$n.png > shots/$n.png 2>/dev/null; done
+for n in 1-home 2-approve 3-chat 4-share; do for e in png jpg; do adb exec-out run-as $PKG cat files/$n.$e > shots/$n.$e 2>/dev/null; done; done
 adb logcat -d | grep -E "AndroidRuntime|TestRunner|FATAL|System.err|com.example" | tail -300 > shots/log.txt
 cat shots/log.txt | grep -A25 "FATAL" | head -60
 grep -q "^OK (" result.txt
 status=$?
 # עותק קטן של הצילומים ביומן, לבדיקה מהירה בלי להוריד קבצים
-for f in shots/*.png; do
-  [ -s "$f" ] && convert "$f" -resize 360x -quality 60 jpg:- 2>/dev/null | base64 -w0 | sed "s#^#SHOT $(basename "$f" .png) #" && echo
-done
+for f in shots/*.jpg; do echo "SHOT $(basename "$f" .jpg) $(base64 -w0 "$f")"; done
 exit $status

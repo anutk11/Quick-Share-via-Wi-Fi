@@ -74,7 +74,7 @@ class WifiJoiner(context: Context) {
     fun release() {
         callback?.let {
             try { cm.unregisterNetworkCallback(it) } catch (_: Exception) { }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) cm.bindProcessToNetwork(null)
+            cm.bindProcessToNetwork(null)
         }
         callback = null
     }

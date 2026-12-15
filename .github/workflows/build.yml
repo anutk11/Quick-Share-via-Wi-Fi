@@ -36,6 +36,14 @@ jobs:
             echo "KEYSTORE_FILE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
           fi
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # האפליקציה נבדקת מול תוכנת המחשב שבתיקייה desktop
+      - name: Compatibility tests
+        run: pip install -q cryptography && gradle :app:testReleaseUnitTest --no-daemon
+
       - name: Build release APK
         env:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}

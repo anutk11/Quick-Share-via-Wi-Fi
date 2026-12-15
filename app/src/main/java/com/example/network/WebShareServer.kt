@@ -211,7 +211,7 @@ class WebShareServer(
         var v = bytes.toDouble()
         var i = -1
         while (v >= 1024 && i < units.length - 1) { v /= 1024; i++ }
-        return String.format("%.1f %sB", v, units[i])
+        return String.format(java.util.Locale.US, "%.1f %sB", v, units[i])
     }
 
     private companion object {

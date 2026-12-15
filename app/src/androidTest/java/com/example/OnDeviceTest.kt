@@ -83,6 +83,8 @@ class OnDeviceTest {
         Thread.sleep(1200)
         val shot = InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot() ?: return
         context.openFileOutput("$name.png", 0).use { shot.compress(Bitmap.CompressFormat.PNG, 100, it) }
+        val soft = shot.copy(Bitmap.Config.ARGB_8888, false)
+        context.openFileOutput("$name.jpg", 0).use { Bitmap.createScaledBitmap(soft, 360, 360 * soft.height / soft.width, true).compress(Bitmap.CompressFormat.JPEG, 65, it) }
     }
 
     private fun eventually(what: String, test: () -> Boolean) {

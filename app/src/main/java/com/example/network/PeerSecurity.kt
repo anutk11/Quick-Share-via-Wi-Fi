@@ -1,7 +1,5 @@
 package com.example.network
 
-import android.content.Context
-import android.util.Log
 import org.json.JSONObject
 import java.security.SecureRandom
 
@@ -12,7 +10,13 @@ import java.security.SecureRandom
  * מאז כל הודעה נחתמת ב-HMAC עם הסוד. מי שרק "טוען" שהוא מכשיר מוכר (ה-id משודר לכולם)
  * לא יכול לחתום, ולכן לא יכול להתחזות או להסיט אליו את ההודעות שלך.
  */
-class PeerSecurity(context: Context, private val myId: String) {
+class PeerSecurity(private val store: Store, private val myId: String) {
+
+    /** אחסון פשוט (SharedPreferences בטלפון, Map בבדיקות). */
+    interface Store {
+        fun get(key: String): String?
+        fun put(key: String, value: String)
+    }
 
     data class Peer(
         val secret: String?,
@@ -20,6 +24,8 @@ class PeerSecurity(context: Context, private val myId: String) {
         val confirmed: Boolean,  // הצד השני כבר הוכיח שהוא מכיר את הסוד
         val verifiedIp: String?, // הכתובת האחרונה שממנה הגיעה הודעה חתומה
         val proto: Int,
+        val caps: String = "",       // יכולות שהגיעו בהודעה מאומתת
+        val trusted: Boolean = false, // מותר לקבל ממנו קבצים בלי לשאול
     )
 
     sealed class Decision {
@@ -29,12 +35,13 @@ class PeerSecurity(context: Context, private val myId: String) {
         object AcceptAndSendMySecret : Decision()
     }
 
-    private val prefs = context.getSharedPreferences("peer_security", Context.MODE_PRIVATE)
+    /** יכולות משידור או מ-QR. לא מאומתות, ולכן רק מוסיפות ולעולם לא מבטלות הצפנה. */
+    private val announcedCaps = java.util.concurrent.ConcurrentHashMap<String, String>()
     private val random = SecureRandom()
     private val lock = Any()
 
     fun get(peerId: String): Peer? {
-        val raw = synchronized(lock) { prefs.getString(peerId, null) } ?: return null
+        val raw = synchronized(lock) { store.get(peerId) } ?: return null
         return try {
             val o = JSONObject(raw)
             Peer(
@@ -43,6 +50,9 @@ class PeerSecurity(context: Context, private val myId: String) {
                 confirmed = o.optBoolean("confirmed", false),
                 verifiedIp = o.optString("ip").ifEmpty { null },
                 proto = o.optInt("proto", 1),
+                caps = o.optString("caps"),
+                // מי שכבר היה מאומת לפני העדכון נחשב מוכר
+                trusted = o.optBoolean("trusted", o.optBoolean("confirmed", false)),
             )
         } catch (e: Exception) {
             null
@@ -56,7 +66,9 @@ class PeerSecurity(context: Context, private val myId: String) {
             .put("confirmed", p.confirmed)
             .put("ip", p.verifiedIp ?: "")
             .put("proto", p.proto)
-        prefs.edit().putString(peerId, o.toString()).apply()
+            .put("caps", p.caps)
+            .put("trusted", p.trusted)
+        store.put(peerId, o.toString())
     }
 
     private fun update(peerId: String, f: (Peer) -> Peer) = synchronized(lock) {
@@ -66,6 +78,38 @@ class PeerSecurity(context: Context, private val myId: String) {
     fun supportsHello(peerId: String): Boolean = (get(peerId)?.proto ?: 1) >= 2
 
     fun markProto(peerId: String, proto: Int) = update(peerId) { if (proto > it.proto) it.copy(proto = proto) else it }
+
+    fun announceCaps(peerId: String, caps: String) { if (caps.isNotEmpty()) announcedCaps[peerId] = caps.take(200) }
+
+    fun caps(peerId: String?): Set<String> {
+        if (peerId.isNullOrEmpty()) return emptySet()
+        return ((get(peerId)?.caps ?: "") + "," + (announcedCaps[peerId] ?: "")).split(',').filter { it.isNotEmpty() }.toSet()
+    }
+
+    fun isTrusted(peerId: String): Boolean = get(peerId)?.trusted == true
+
+    fun trust(peerId: String) { if (!peerId.startsWith("manual") && !isTrusted(peerId)) update(peerId) { it.copy(trusted = true) } }
+
+    /** הסוד לחתימת לחיצת היד: רק אם הצד השני כבר הוכיח שהוא מכיר אותו. */
+    fun handshakeSecret(peerId: String?): String? =
+        peerId?.let { get(it) }?.takeUnless { it.owner == "me" && !it.confirmed }?.secret
+
+    sealed class Handshake {
+        object Reject : Handshake()
+        class Accept(val secret: String?) : Handshake()
+    }
+
+    /** האם לקבל לחיצת יד מוצפנת. ההודעה שבתוך הערוץ עדיין עוברת authorize. */
+    fun authorizeHandshake(hello: JSONObject, senderIp: String): Handshake = synchronized(lock) {
+        val senderId = hello.optString("sender_id", "")
+        if (senderId.isEmpty() || senderId == myId) return Handshake.Reject
+        if (!hello.isNull("recipient_id") && hello.optString("recipient_id") != myId) return Handshake.Reject
+        if (!hello.has("auth")) return Handshake.Accept(null)
+        val secret = get(senderId)?.secret ?: return Handshake.Reject
+        if (Protocol.verifyMac(secret, hello)) return Handshake.Accept(secret)
+        reject(senderId, senderIp)
+        Handshake.Reject
+    }
 
     fun isConfirmed(peerId: String): Boolean = get(peerId)?.confirmed == true
 
@@ -102,7 +146,16 @@ class PeerSecurity(context: Context, private val myId: String) {
     }
 
     /** האם לקבל הודעה נכנסת. נקרא לפני קבלת גוף הקובץ. */
-    fun authorize(header: JSONObject, senderIp: String): Decision = synchronized(lock) { authorizeLocked(header, senderIp) }
+    fun authorize(header: JSONObject, senderIp: String): Decision = synchronized(lock) {
+        val decision = authorizeLocked(header, senderIp)
+        if (decision !is Decision.Reject && (header.has("auth") || header.has("pair_secret"))) {
+            val caps = header.optString("caps").take(200)
+            val id = header.optString("sender_id")
+            if (get(id)?.caps != caps) update(id) { it.copy(caps = caps) }
+            if (caps.isEmpty()) announcedCaps.remove(id)
+        }
+        decision
+    }
 
     private fun authorizeLocked(header: JSONObject, senderIp: String): Decision {
         val senderId = header.optString("sender_id", "")
@@ -146,7 +199,6 @@ class PeerSecurity(context: Context, private val myId: String) {
     }
 
     private fun reject(senderId: String, ip: String): Decision {
-        Log.w("PeerSecurity", "Rejected unauthenticated message claiming to be $senderId from $ip")
         onRejected?.invoke(senderId, ip)
         return Decision.Reject
     }

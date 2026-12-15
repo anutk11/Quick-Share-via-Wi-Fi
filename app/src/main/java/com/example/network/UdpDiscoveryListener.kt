@@ -38,6 +38,9 @@ class UdpDiscoveryListener(private val context: Context) {
     /** בקשה לשלוח hello למכשיר (היכרות / אימות כתובת חדשה). (peerId, ip, port) */
     var onHelloNeeded: ((String, String, Int) -> Unit)? = null
 
+    /** מכשיר שידר (id, ip). לא מאומת. */
+    var onSeen: ((String, String) -> Unit)? = null
+
     private val deviceMap = ConcurrentHashMap<String, DiscoveredDevice>()
     private val manualIds = ConcurrentHashMap.newKeySet<String>()
     private val _discoveredDevices = MutableStateFlow<List<DiscoveredDevice>>(emptyList())
@@ -54,28 +57,15 @@ class UdpDiscoveryListener(private val context: Context) {
         if (listenerJob?.isActive == true) return
         multicastLock = NetworkUtils.acquireMulticastLock(context)
         listenerJob = scope.launch(Dispatchers.IO) {
-            try {
-                val s = DatagramSocket(null as java.net.SocketAddress?).apply {
-                    reuseAddress = true
-                    bind(InetSocketAddress("0.0.0.0", Protocol.UDP_PORT))
-                    soTimeout = 3000
+            // תקלה (למשל הפורט עוד תפוס, או מעבר רשת) לא מפסיקה את הגילוי עד להפעלה מחדש
+            while (isActive) {
+                try {
+                    listen { isActive }
+                } catch (e: Exception) {
+                    if (isActive) Log.w(TAG, "UDP listener failed, retrying", e)
                 }
-                socket = s
-                _isListening.value = true
-                val buf = ByteArray(BUFFER_SIZE)
-                while (isActive) {
-                    try {
-                        val packet = DatagramPacket(buf, buf.size)
-                        s.receive(packet)
-                        val ip = packet.address?.hostAddress ?: continue
-                        parseAndStoreDevice(String(packet.data, packet.offset, packet.length, Charsets.UTF_8), ip)
-                    } catch (_: SocketTimeoutException) {
-                    }
-                }
-            } catch (e: Exception) {
-                if (isActive) Log.e(TAG, "UDP listener failed", e)
-            } finally {
-                stopListeningInternal()
+                _isListening.value = false
+                delay(2000)
             }
         }
         cleanupJob = scope.launch {
@@ -87,6 +77,26 @@ class UdpDiscoveryListener(private val context: Context) {
                     now - d.lastSeenTimestamp > timeout
                 }
                 publish()
+            }
+        }
+    }
+
+    private fun listen(active: () -> Boolean) {
+        DatagramSocket(null as java.net.SocketAddress?).use { s ->
+            s.reuseAddress = true
+            s.bind(InetSocketAddress("0.0.0.0", Protocol.UDP_PORT))
+            s.soTimeout = 3000
+            socket = s
+            _isListening.value = true
+            val buf = ByteArray(BUFFER_SIZE)
+            while (active()) {
+                try {
+                    val packet = DatagramPacket(buf, buf.size)
+                    s.receive(packet)
+                    val ip = packet.address?.hostAddress ?: continue
+                    parseAndStoreDevice(String(packet.data, packet.offset, packet.length, Charsets.UTF_8), ip)
+                } catch (_: SocketTimeoutException) {
+                }
             }
         }
     }
@@ -110,6 +120,12 @@ class UdpDiscoveryListener(private val context: Context) {
         manualIds.add(id)
         deviceMap[id] = DiscoveredDevice(id = id, name = name, ipAddress = ipAddress, port = port,
             lastSeenTimestamp = System.currentTimeMillis())
+        publish()
+    }
+
+    fun remove(id: String) {
+        manualIds.remove(id)
+        deviceMap.remove(id)
         publish()
     }
 
@@ -141,6 +157,8 @@ class UdpDiscoveryListener(private val context: Context) {
             val proto = o.optInt("proto", 1)
             val sec = security
             if (proto >= 2) sec?.markProto(id, proto)
+            sec?.announceCaps(id, o.optString("caps"))
+            onSeen?.invoke(id, ip)
 
             // הוספה ידנית לאותה כתובת מתאחדת עם המכשיר האמיתי
             deviceMap.remove("manual_$ip")?.let { manualIds.remove(it.id) }
@@ -170,7 +188,11 @@ class UdpDiscoveryListener(private val context: Context) {
 
     private fun publish() {
         val sec = security
-        _discoveredDevices.value = deviceMap.values.sortedWith(
+        val now = System.currentTimeMillis()
+        // הזמן מוחלף ב"מחובר": בלי זה הרשימה הייתה משתנה, והמסך מצויר מחדש, בכל שידור
+        _discoveredDevices.value = deviceMap.values.map {
+            it.copy(online = now - it.lastSeenTimestamp <= DEVICE_TIMEOUT_MS, lastSeenTimestamp = 0)
+        }.sortedWith(
             compareByDescending<DiscoveredDevice> { sec?.isConfirmed(it.id) == true }.thenBy { it.name.lowercase() }
         )
     }

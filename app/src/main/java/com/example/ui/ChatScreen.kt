@@ -4,7 +4,8 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -42,6 +43,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -67,9 +69,9 @@ fun ChatScreen(vm: MainViewModel, device: DiscoveredDevice, contentPadding: Padd
     val chats by vm.chats.collectAsStateWithLifecycle()
     val devices by vm.devices.collectAsStateWithLifecycle()
     // הכתובת העדכנית של המכשיר (אם השתנתה בזמן שהשיחה פתוחה)
-    val target = devices.firstOrNull { it.id == device.id } ?: device
+    val target = remember(devices, device) { vm.current(device) }
     val messages = chats[device.id].orEmpty()
-    var text by remember { mutableStateOf("") }
+    var text by rememberSaveable(device.id) { mutableStateOf("") }
     var menu by remember { mutableStateOf(false) }
     var attach by remember { mutableStateOf(false) }
     var confirmReset by remember { mutableStateOf(false) }
@@ -82,10 +84,6 @@ fun ChatScreen(vm: MainViewModel, device: DiscoveredDevice, contentPadding: Padd
         uri?.let { vm.sendFolder(target, it) }
     }
 
-    LaunchedEffect(device.id) {
-        vm.openChatId = device.id
-        vm.markRead(device.id)
-    }
     LaunchedEffect(messages.size) {
         if (messages.isNotEmpty()) listState.animateScrollToItem(messages.size - 1)
         vm.markRead(device.id)
@@ -102,7 +100,9 @@ fun ChatScreen(vm: MainViewModel, device: DiscoveredDevice, contentPadding: Padd
                         Icon(Icons.Filled.Lock, contentDescription = "מאומת", tint = Success, modifier = Modifier.height(14.dp))
                     }
                 }
-                Text(target.ipAddress, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                val status = listOfNotNull(if (target.online) "מחובר" else "לא מחובר", ltr(target.ipAddress),
+                    "מוצפן".takeIf { vm.isVerified(target.id) && vm.isEncrypted(target.id) })
+                Text(status.joinToString(" · "), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             IconButton(onClick = { vm.sendPing(target) }) { Icon(Icons.Filled.Notifications, contentDescription = "פינג") }
             Box {
@@ -110,6 +110,7 @@ fun ChatScreen(vm: MainViewModel, device: DiscoveredDevice, contentPadding: Padd
                 DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                     DropdownMenuItem(text = { Text("נקה שיחה") }, onClick = { menu = false; vm.clearChat(target.id) })
                     DropdownMenuItem(text = { Text("אפס אבטחה") }, onClick = { menu = false; confirmReset = true })
+                    DropdownMenuItem(text = { Text("הסר מהרשימה") }, onClick = { menu = false; vm.forget(target) })
                 }
             }
         }
@@ -127,7 +128,7 @@ fun ChatScreen(vm: MainViewModel, device: DiscoveredDevice, contentPadding: Padd
                         modifier = Modifier.fillMaxWidth().padding(24.dp))
                 }
             }
-            items(messages, key = { it.id }) { m -> Bubble(m) { openUri(context, m.uri) } }
+            items(messages, key = { it.id }) { m -> Bubble(m, onOpenFile = { openUri(context, m.uri) }, onResend = { vm.resend(target, m) }) }
         }
 
         // ---------- שורת כתיבה ----------
@@ -164,28 +165,43 @@ fun ChatScreen(vm: MainViewModel, device: DiscoveredDevice, contentPadding: Padd
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun Bubble(m: ChatMessage, onOpenFile: () -> Unit) {
+private fun Bubble(m: ChatMessage, onOpenFile: () -> Unit, onResend: () -> Unit) {
+    val context = LocalContext.current
+    val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
+    val canResend = m.failed && (!m.isFile || m.uri != null)
     val uriHandler = LocalUriHandler.current
-    val isLink = !m.isFile && (m.textOrFileName.startsWith("http://") || m.textOrFileName.startsWith("https://"))
+    val isLink = !m.isFile && (m.textOrFileName.startsWith("http://") || m.textOrFileName.startsWith("https://") || m.textOrFileName.startsWith("www."))
     Row(Modifier.fillMaxWidth(), horizontalArrangement = if (m.isFromMe) Arrangement.Start else Arrangement.End) {
         Column(
             Modifier.widthIn(max = 290.dp)
                 .clip(RoundedCornerShape(16.dp))
                 .background(if (m.isFromMe) BubbleOutgoingDark else BubbleIncomingDark)
-                .clickable(enabled = (m.isFile && m.uri != null) || isLink) {
-                    if (isLink) runCatching { uriHandler.openUri(m.textOrFileName) } else onOpenFile()
-                }
+                .combinedClickable(
+                    onLongClick = {
+                        clipboard.setText(androidx.compose.ui.text.AnnotatedString(m.textOrFileName))
+                        android.widget.Toast.makeText(context, "הועתק", android.widget.Toast.LENGTH_SHORT).show()
+                    },
+                    onClick = {
+                        when {
+                            canResend -> onResend()
+                            isLink -> runCatching { uriHandler.openUri(if (m.textOrFileName.startsWith("www.")) "http://${m.textOrFileName}" else m.textOrFileName) }
+                            m.isFile && m.uri != null -> onOpenFile()
+                            m.isFile && !m.isFromMe -> openDownloads(context)
+                        }
+                    },
+                )
                 .padding(horizontal = 12.dp, vertical = 8.dp),
         ) {
             if (m.isFile) {
                 Text((if (m.textOrFileName.endsWith("/")) "📁 " else "📄 ") + m.textOrFileName, fontWeight = FontWeight.Bold, color = androidx.compose.ui.graphics.Color.White)
-                if (!m.isFromMe) Text("נשמר בהורדות › Wi-Fi Share · הקש לפתיחה", fontSize = 11.sp, color = androidx.compose.ui.graphics.Color(0xFFCBD5E1))
+                if (!m.isFromMe) Text("נשמר בהורדות, בתיקייה Wi-Fi Share · הקש לפתיחה", fontSize = 11.sp, color = androidx.compose.ui.graphics.Color(0xFFCBD5E1))
             } else {
                 Text(m.textOrFileName, color = if (isLink) androidx.compose.ui.graphics.Color(0xFF7DD3FC) else androidx.compose.ui.graphics.Color.White)
             }
             Spacer(Modifier.height(2.dp))
-            Text(timeText(m.timestamp) + if (m.failed) " · לא נשלח" else "", fontSize = 10.sp,
+            Text(timeText(m.timestamp) + if (canResend) " · לא נשלח, הקש לשליחה חוזרת" else if (m.failed) " · לא נשלח" else "", fontSize = 10.sp,
                 color = if (m.failed) Danger else androidx.compose.ui.graphics.Color(0xFF94A3B8))
         }
     }

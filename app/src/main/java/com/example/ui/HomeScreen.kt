@@ -44,6 +44,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -74,6 +75,8 @@ fun HomeScreen(vm: MainViewModel, contentPadding: PaddingValues, onOpenChat: (Di
     val history by vm.history.collectAsStateWithLifecycle()
     val unread by vm.unread.collectAsStateWithLifecycle()
     val pending by vm.pendingShare.collectAsStateWithLifecycle()
+    val pendingText by vm.pendingText.collectAsStateWithLifecycle()
+    val hasPending = pending.isNotEmpty() || pendingText != null
 
     var showQr by remember { mutableStateOf(false) }
     var showManual by remember { mutableStateOf(false) }
@@ -84,9 +87,8 @@ fun HomeScreen(vm: MainViewModel, contentPadding: PaddingValues, onOpenChat: (Di
     val scanner = rememberLauncherForActivityResult(ScanContract()) { result ->
         result.contents?.let { text -> vm.handleScannedQr(text)?.let(onOpenChat) }
     }
-    val hotspotPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { granted ->
-        if (granted.values.all { it }) vm.startHotspot()
-        else vm.startHotspot() // יחזיר הודעה ברורה שחסרה הרשאה
+    val hotspotPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        vm.startHotspot()   // גם בלי אישור: יחזיר הודעה ברורה שחסרה הרשאה
     }
 
     LazyColumn(
@@ -110,7 +112,7 @@ fun HomeScreen(vm: MainViewModel, contentPadding: PaddingValues, onOpenChat: (Di
                                 Icon(Icons.Filled.Edit, contentDescription = "שנה שם", modifier = Modifier.size(16.dp))
                             }
                         }
-                        Text("כתובת: $ip", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text("כתובת: ${ltr(ip)}", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     Pill(
                         when {
@@ -130,11 +132,11 @@ fun HomeScreen(vm: MainViewModel, contentPadding: PaddingValues, onOpenChat: (Di
         }
 
         // ---------- שיתוף שממתין ליעד ----------
-        if (pending.isNotEmpty()) {
+        if (hasPending) {
             item {
                 Card(colors = CardDefaults.cardColors(containerColor = Accent.copy(alpha = 0.2f)), shape = RoundedCornerShape(16.dp)) {
                     Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text("📎 ${pending.size} קבצים מוכנים לשליחה — בחר מכשיר מהרשימה", Modifier.weight(1f), fontWeight = FontWeight.Bold)
+                        Text("📎 " + (if (pending.isEmpty()) "הטקסט מוכן" else if (pending.size == 1) "קובץ אחד מוכן" else "${pending.size} קבצים מוכנים") + " לשליחה. בחר מכשיר מהרשימה", Modifier.weight(1f), fontWeight = FontWeight.Bold)
                         TextButton(onClick = { vm.setPendingShare(emptyList()) }) { Text("בטל") }
                     }
                 }
@@ -196,8 +198,8 @@ fun HomeScreen(vm: MainViewModel, contentPadding: PaddingValues, onOpenChat: (Di
             }
         }
         items(devices, key = { it.id }) { d ->
-            DeviceRow(d, vm.isVerified(d.id), unread[d.id] ?: 0) {
-                if (pending.isNotEmpty()) vm.sendPendingShare(d)
+            DeviceRow(d, vm.isVerified(d.id), vm.isEncrypted(d.id), unread[d.id] ?: 0) {
+                if (hasPending) vm.sendPendingShare(d)
                 onOpenChat(d)
             }
         }
@@ -215,9 +217,9 @@ fun HomeScreen(vm: MainViewModel, contentPadding: PaddingValues, onOpenChat: (Di
                     Text(if (!h.isSuccess) "❌" else if (h.incoming) "⬇️" else "⬆️")
                     Gap()
                     Column(Modifier.weight(1f)) {
-                        Text(h.payloadInfo, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text("${if (h.incoming) "מ" else "אל"}-${h.targetName} · ${timeText(h.timestamp)}" +
-                            (if (h.sizeBytes > 0 && h.type == com.example.model.TransferType.FILE) " · ${humanSize(h.sizeBytes)}" else ""),
+                        Text(isolated(h.payloadInfo), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text("${if (h.incoming) "מאת" else "אל"} ${isolated(h.targetName)} · ${timeText(h.timestamp)}" +
+                            (if (h.sizeBytes > 0 && h.type == com.example.model.TransferType.FILE) " · ${ltr(humanSize(h.sizeBytes))}" else ""),
                             fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
@@ -257,7 +259,7 @@ private fun ActionTile(emoji: String, label: String, modifier: Modifier = Modifi
 }
 
 @Composable
-private fun DeviceRow(d: DiscoveredDevice, verified: Boolean, unread: Int, onClick: () -> Unit) {
+private fun DeviceRow(d: DiscoveredDevice, verified: Boolean, encrypted: Boolean, unread: Int, onClick: () -> Unit) {
     val isPhone = d.id.startsWith("android")
     Surface(
         modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).clickable(onClick = onClick),
@@ -266,7 +268,7 @@ private fun DeviceRow(d: DiscoveredDevice, verified: Boolean, unread: Int, onCli
         Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.size(44.dp).clip(CircleShape), contentAlignment = Alignment.Center) {
                 Surface(color = Brand.copy(alpha = 0.18f), modifier = Modifier.fillMaxSize()) {}
-                Text(if (isPhone) "📱" else "💻", fontSize = 22.sp)
+                Text(if (isPhone) "📱" else "💻", fontSize = 22.sp, modifier = Modifier.alpha(if (d.online) 1f else 0.4f))
             }
             Gap(12)
             Column(Modifier.weight(1f)) {
@@ -277,7 +279,8 @@ private fun DeviceRow(d: DiscoveredDevice, verified: Boolean, unread: Int, onCli
                         Icon(Icons.Filled.Lock, contentDescription = "מאומת", tint = Success, modifier = Modifier.size(14.dp))
                     }
                 }
-                Text(d.ipAddress, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text((if (d.online) "מחובר" else "לא מחובר") + (if (verified && encrypted) " · מוצפן" else "") + " · ${ltr(d.ipAddress)}",
+                    fontSize = 12.sp, color = if (d.online) Success else MaterialTheme.colorScheme.onSurfaceVariant)
             }
             if (unread > 0) Badge { Text("$unread") }
         }
@@ -374,6 +377,12 @@ fun WebShareDialog(vm: MainViewModel, onDismiss: () -> Unit) {
                         }
                     }
                     item {
+                        OutlinedButton(onClick = {
+                            context.startActivity(android.content.Intent.createChooser(android.content.Intent(android.content.Intent.ACTION_SEND)
+                                .setType("text/plain").putExtra(android.content.Intent.EXTRA_TEXT, url), "שלח את הקישור"))
+                        }, modifier = Modifier.fillMaxWidth()) { Text("שתף את הקישור") }
+                    }
+                    item {
                         OutlinedButton(onClick = { picker.launch("*/*") }, modifier = Modifier.fillMaxWidth()) {
                             Text(if (hosted == 0) "בחר קבצים לשיתוף" else "משותפים $hosted קבצים — החלף")
                         }
@@ -383,7 +392,7 @@ fun WebShareDialog(vm: MainViewModel, onDismiss: () -> Unit) {
                         items(uploads, key = { it.id }) { up ->
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text(up.filename, Modifier.weight(1f).clickable {
-                                    openUri(context, Uri.fromFile(up.file).toString())
+                                    openUri(context, up.uri)
                                 }, maxLines = 1, overflow = TextOverflow.Ellipsis, color = Brand)
                                 TextButton(onClick = { vm.removeUpload(up, true) }) { Text("מחק") }
                             }

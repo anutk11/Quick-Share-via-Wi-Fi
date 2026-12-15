@@ -47,6 +47,34 @@ object NetworkUtils {
 
     fun getLocalIpAddress(@Suppress("UNUSED_PARAMETER") context: Context): String = localIpv4s().firstOrNull() ?: "לא מחובר"
 
+    /** רשתות ה-Wi-Fi המחוברות (גם כאלה בלי אינטרנט). */
+    @Suppress("DEPRECATION")
+    fun wifiNetworks(context: Context): List<android.net.Network> = runCatching {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        cm.allNetworks.filter { cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true }
+    }.getOrDefault(emptyList())
+
+    /**
+     * קושר חיבור לרשת ה-Wi-Fi שבה נמצאת הכתובת. כשה-Wi-Fi בלי אינטרנט (נקודה חמה של המחשב)
+     * והסלולר פועל, אנדרואיד שולח חיבורים לסלולר, והם נכשלים.
+     */
+    fun bindToPeer(context: Context, socket: java.net.Socket, ip: String) {
+        val target = runCatching { java.net.InetAddress.getByName(ip) as? Inet4Address }.getOrNull() ?: return
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        for (network in wifiNetworks(context)) {
+            val near = cm.getLinkProperties(network)?.linkAddresses.orEmpty().any { link ->
+                (link.address as? Inet4Address)?.let { sameSubnet(it.address, target.address, link.prefixLength) } == true
+            }
+            if (near) { runCatching { network.bindSocket(socket) }; return }
+        }
+    }
+
+    internal fun sameSubnet(a: ByteArray, b: ByteArray, prefix: Int): Boolean {
+        val mask = if (prefix == 0) 0 else -1 shl (32 - prefix)
+        fun int(x: ByteArray) = java.nio.ByteBuffer.wrap(x).int
+        return int(a) and mask == int(b) and mask
+    }
+
     fun isWifiConnected(context: Context): Boolean {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
         val caps = cm.getNetworkCapabilities(cm.activeNetwork ?: return localIpv4s().isNotEmpty())

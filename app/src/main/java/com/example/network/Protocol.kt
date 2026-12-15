@@ -1,7 +1,6 @@
 package com.example.network
 
 import org.json.JSONObject
-import java.io.DataInputStream
 import java.io.InputStream
 import java.io.OutputStream
 import java.nio.ByteBuffer
@@ -36,12 +35,21 @@ object Protocol {
     const val TYPE_FOLDER = "folder"
     const val TYPE_HELLO = "hello"
     const val TYPE_DISCOVER = "discover"
+    const val TYPE_SECURE = "secure"
+
+    /** יכולות נוספות. מחרוזת ולא רשימה, כי החתימה מכסה רק ערכים פשוטים. */
+    const val CAP_ENCRYPT = "enc1"
+    const val CAP_RESUME = "resume1"
+    const val CAPS = "$CAP_ENCRYPT,$CAP_RESUME"
     const val PING_PAYLOAD = "__CHAT_PING_REQ__"
 
     const val MAX_HEADER_BYTES = 1 * 1024 * 1024            // header ולהודעות טקסט
     const val MAX_TRANSFER_BYTES = 100L * 1024 * 1024 * 1024  // קובץ/תיקייה בודדים
     const val ACK_OK: Int = 1
     const val ACK_REJECTED: Int = 0
+    const val SECURE_READY: Int = 2     // תשובה ללחיצת יד מוצפנת, ואחריה אורך + JSON
+    const val BODY_READY: Int = 3       // המקבל מוכן לגוף, ואחריו 8 בתים: מאיזה מקום להמשיך
+    const val CHUNK = 256 * 1024
 
     fun newNonce(): String = UUID.randomUUID().toString().replace("-", "")
 
@@ -53,7 +61,7 @@ object Protocol {
     }
 
     /** קורא header. מחזיר null אם החיבור נסגר/הקלט לא תקין (למשל בדיקת חיבור ריקה). */
-    fun readHeader(input: DataInputStream): JSONObject? {
+    fun readHeader(input: InputStream): JSONObject? {
         val lenBytes = ByteArray(4)
         if (!readFully(input, lenBytes)) return null
         val len = ByteBuffer.wrap(lenBytes).order(ByteOrder.BIG_ENDIAN).int
@@ -146,5 +154,29 @@ object Protocol {
         val base = (raw ?: "").replace('\\', '/').substringAfterLast('/')
         val cleaned = INVALID_NAME_CHARS.replace(base, "_").trim().trim('.')
         return if (cleaned.isEmpty()) fallback else cleaned.take(200)
+    }
+}
+
+/** סיבות כישלון, זהות ל-SEND_ERRORS בתוכנה במחשב. */
+enum class SendError(val text: String) {
+    CONNECT("לא ניתן להתחבר. ודא שהתוכנה פתוחה בצד השני ושאתם באותה רשת"),
+    IO("החיבור נקטע. שליחה חוזרת תמשיך מהמקום שבו נעצרה"),
+    MISSING("לא ניתן לקרוא את הקובץ"),
+    TOO_LARGE("הקובץ גדול מהמותר (אולי מותקנת בצד השני גרסה ישנה, שמוגבלת ל-5GB)"),
+    SPACE("אין מספיק מקום פנוי במכשיר השני"),
+    SAVE_FAILED("המכשיר השני לא הצליח לשמור את הקובץ"),
+    PEER_CANCELLED("ההעברה בוטלה בצד השני"),
+    DECLINED("הצד השני לא אישר לקבל את הקובץ"),
+    SOURCE_CHANGED("הקובץ השתנה בזמן השליחה. נסה שוב"),
+    AUTH("המכשיר השני סירב לקבל. אולי זה מכשיר אחר שקיבל את הכתובת, או שאחד הצדדים הותקן מחדש ('אפס אבטחה')"),
+    REJECTED("המכשיר השני סירב לקבל"),
+    CANCELLED("השליחה בוטלה");
+
+    companion object {
+        private val reasons = mapOf('A' to AUTH, 'S' to SPACE, 'L' to TOO_LARGE, 'W' to SAVE_FAILED,
+            'C' to PEER_CANCELLED, 'D' to DECLINED)
+
+        fun fromReason(code: Int): SendError = if (code < 0) REJECTED else reasons[code.toChar()] ?: REJECTED
+        fun code(error: SendError): Int? = reasons.entries.firstOrNull { it.value == error }?.key?.code
     }
 }

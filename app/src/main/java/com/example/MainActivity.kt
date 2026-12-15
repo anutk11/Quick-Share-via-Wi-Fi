@@ -1,6 +1,8 @@
 package com.example
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -8,6 +10,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
@@ -20,19 +23,18 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.example.model.DiscoveredDevice
 import com.example.ui.ChatScreen
 import com.example.ui.HomeScreen
-import com.example.ui.TransferBar
+import com.example.ui.ReceiveDialog
+import com.example.ui.TransfersPanel
 import com.example.ui.theme.MyApplicationTheme
 import com.example.viewmodel.MainViewModel
+import kotlinx.coroutines.flow.collectLatest
 
 class MainActivity : ComponentActivity() {
     private val vm: MainViewModel by viewModels()
@@ -40,7 +42,11 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        handleShareIntent(intent)
+        Notifications.createChannels(this)
+        // ביצירה מחדש (סיבוב המסך) או בפתיחה מרשימת האחרונות זו אותה כוונה ישנה, והקבצים כבר טופלו
+        val replay = savedInstanceState != null || (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0
+        if (!replay && !handleExit(intent)) handleShareIntent(intent)
+        if (savedInstanceState == null) askPermissions()
         setContent {
             MyApplicationTheme(darkTheme = true) {
                 // כל הממשק בעברית — מימין לשמאל גם בטלפון שהשפה שלו אנגלית
@@ -53,7 +59,38 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        handleShareIntent(intent)
+        if (!handleExit(intent)) handleShareIntent(intent)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        vm.inForeground = true
+        if (!isFinishing) KeepAliveService.start(this)
+    }
+
+    override fun onStop() {
+        super.onStop()
+        vm.inForeground = false
+    }
+
+    /** "יציאה" מההתראה הקבועה. */
+    private fun handleExit(intent: Intent?): Boolean {
+        if (intent?.action != Notifications.ACTION_EXIT) return false
+        KeepAliveService.stop(this)
+        finishAndRemoveTask()
+        return true
+    }
+
+    private val permissions = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { }
+
+    /** התראות (אנדרואיד 13+), ושמירה בתיקיית ההורדות (אנדרואיד 7 עד 9). */
+    private fun askPermissions() {
+        val wanted = when {
+            Build.VERSION.SDK_INT >= 33 -> Manifest.permission.POST_NOTIFICATIONS
+            Build.VERSION.SDK_INT <= 28 -> Manifest.permission.WRITE_EXTERNAL_STORAGE
+            else -> return
+        }
+        if (checkSelfPermission(wanted) != PackageManager.PERMISSION_GRANTED) permissions.launch(arrayOf(wanted))
     }
 
     /** "שתף" מהגלריה/קבצים → הקבצים ממתינים לבחירת מכשיר. */
@@ -70,23 +107,26 @@ class MainActivity : ComponentActivity() {
                 else intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)) ?: emptyList()
             else -> emptyList()
         }
-        if (uris.isNotEmpty()) vm.setPendingShare(uris)
+        val text = intent.getStringExtra(Intent.EXTRA_TEXT)?.takeIf { uris.isEmpty() && it.isNotBlank() && intent.action == Intent.ACTION_SEND }
+        if (uris.isNotEmpty() || text != null) {
+            vm.closeChat()      // כדי לבחור למי לשלוח
+            vm.setPendingShare(uris, text)
+        }
     }
 }
 
 @androidx.compose.runtime.Composable
 private fun AppRoot(vm: MainViewModel) {
     val snackbar = remember { SnackbarHostState() }
-    var openDevice by remember { mutableStateOf<DiscoveredDevice?>(null) }
-    val progress by vm.transferProgress.collectAsStateWithLifecycle()
-    val receive by vm.receiveProgress.collectAsStateWithLifecycle()
+    val openDevice by vm.openDevice.collectAsStateWithLifecycle()
+    val transfers by vm.transfers.collectAsStateWithLifecycle()
+    val questions by vm.questions.collectAsStateWithLifecycle()
 
     LaunchedEffect(Unit) {
-        vm.events.collect { snackbar.showSnackbar(it) }
+        vm.events.collectLatest { snackbar.showSnackbar(it) }
     }
     BackHandler(enabled = openDevice != null) {
-        openDevice = null
-        vm.openChatId = null
+        vm.closeChat()
     }
 
     Scaffold(
@@ -95,15 +135,16 @@ private fun AppRoot(vm: MainViewModel) {
         snackbarHost = { SnackbarHost(snackbar) },
         bottomBar = {
             Column(Modifier.navigationBarsPadding()) {
-                TransferBar(progress, receive) { vm.dismissProgress() }
+                TransfersPanel(transfers, vm::cancelTransfer, vm::dismissTransfer)
             }
         },
     ) { padding ->
         val device = openDevice
         if (device == null) {
-            HomeScreen(vm, padding) { openDevice = it }
+            HomeScreen(vm, padding) { vm.openChat(it) }
         } else {
             ChatScreen(vm, device, padding)
         }
     }
+    questions.firstOrNull()?.let { q -> ReceiveDialog(q) { vm.answer(q, it) } }
 }

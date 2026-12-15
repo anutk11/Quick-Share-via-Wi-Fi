@@ -2,12 +2,11 @@ package com.example.network
 
 import android.content.Context
 import android.net.Uri
-import android.os.Environment
 import android.provider.OpenableColumns
 import android.util.Log
 import com.example.model.WebShareUpload
+import com.example.utils.IncomingFiles
 import fi.iki.elonen.NanoHTTPD
-import java.io.File
 import java.net.URLEncoder
 import java.security.SecureRandom
 import java.util.Collections
@@ -23,20 +22,22 @@ import java.util.UUID
  *  - שני קבצים באותו שם לא דורסים זה את זה (מזהה לכל קובץ).
  *  - שמות בעברית מגיעים נכון לדפדפן (filename* לפי RFC 5987) ועם גודל (פס התקדמות בדפדפן).
  *  - העלאה מוגבלת בגודל ובמקום הפנוי; שם הקובץ מנוקה מנתיבים.
- *  - קבצים שהועלו נשמרים בתיקייה קבועה (לא ב-cache שאנדרואיד מוחק כשחסר מקום).
+ *  - קבצים שהועלו נכתבים ישר לתיקיית ההורדות, בלי עותק זמני ובלי הגבלת 2GB של הספרייה.
  */
-class WebShareServer(private val context: Context, port: Int = 8080) : NanoHTTPD(port) {
+class WebShareServer(
+    private val context: Context,
+    private val files: IncomingFiles,
+    private val transfers: TransferBoard,
+    port: Int = 8080,
+) : NanoHTTPD(port) {
 
     private data class Hosted(val uri: Uri, val name: String, val size: Long)
 
     private val hostedFiles = Collections.synchronizedMap(LinkedHashMap<String, Hosted>())
-    private val uploads = Collections.synchronizedList(mutableListOf<WebShareUpload>())
     var onUploadReceived: ((WebShareUpload) -> Unit)? = null
 
     /** קוד הגישה — חלק מהכתובת שמוצגת/מקודדת ב-QR. */
     val accessKey: String = randomKey()
-
-    fun getUploads(): List<WebShareUpload> = uploads.toList()
 
     /** הכתובת המלאה להצגה ול-QR. */
     fun urlFor(ip: String): String = "http://$ip:$listeningPort/?k=$accessKey"
@@ -75,7 +76,7 @@ class WebShareServer(private val context: Context, port: Int = 8080) : NanoHTTPD
         val h = hostedFiles[id] ?: return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "File not found")
         val input = context.contentResolver.openInputStream(h.uri)
             ?: return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "File not found")
-        val mime = com.example.utils.FileSaveUtils.mimeOf(h.name)
+        val mime = IncomingFiles.mimeOf(h.name)
         val response = if (h.size >= 0) newFixedLengthResponse(Response.Status.OK, mime, input, h.size)
                        else newChunkedResponse(Response.Status.OK, mime, input)
         val ascii = h.name.filter { it.code in 32..126 && it != '"' && it != '\\' }.ifEmpty { "download" }
@@ -84,43 +85,29 @@ class WebShareServer(private val context: Context, port: Int = 8080) : NanoHTTPD
         return response
     }
 
+    /** הקובץ הוא גוף הבקשה עצמו (POST /upload?name=...), והוא נכתב ליעד תוך כדי הקבלה. */
     private fun handleUpload(session: IHTTPSession): Response {
         val length = session.headers["content-length"]?.toLongOrNull() ?: -1L
-        val dir = uploadDir()
-        if (length <= 0 || length > Protocol.MAX_TRANSFER_BYTES || length + 200L * 1024 * 1024 > dir.usableSpace) {
-            return newFixedLengthResponse(Response.Status.PAYLOAD_TOO_LARGE, MIME_PLAINTEXT, "File too large / not enough space")
+        if (length < 0 || length > Protocol.MAX_TRANSFER_BYTES || length + PeerServer.RESERVE_BYTES > files.freeBytes()) {
+            return refuse(Response.Status.PAYLOAD_TOO_LARGE)
         }
-        val files = HashMap<String, String>()
-        session.parseBody(files)
-        val tempPath = files["file"]
-            ?: return newFixedLengthResponse(Response.Status.BAD_REQUEST, MIME_PLAINTEXT, "No file uploaded")
-        val rawName = session.parameters["file"]?.firstOrNull()
-        val name = Protocol.safeFileName(rawName, "upload_${System.currentTimeMillis()}")
-        val target = uniqueFile(dir, name)
-        val temp = File(tempPath)
-        if (!temp.renameTo(target)) {
-            temp.copyTo(target, overwrite = false)
-            temp.delete()
+        val name = Protocol.safeFileName(session.parameters["name"]?.firstOrNull(), "upload_${System.currentTimeMillis()}")
+        val transfer = transfers.create(true, name, "הדפדפן (${session.remoteIpAddress})", length, TransferStage.MOVING)
+        val saved = try {
+            files.save(name, length, session.inputStream) { transfer.advance(it) }
+        } catch (e: Exception) {
+            Log.w(TAG, "Upload failed", e)
+            transfer.finish(false, "ההעלאה נקטעה")
+            return refuse(Response.Status.INTERNAL_ERROR)
         }
-        val upload = WebShareUpload(id = UUID.randomUUID().toString(), filename = target.name, file = target,
-            timestamp = System.currentTimeMillis())
-        uploads.add(upload)
-        onUploadReceived?.invoke(upload)
+        transfer.finish(true)
+        onUploadReceived?.invoke(WebShareUpload(UUID.randomUUID().toString(), saved.name, saved.uri ?: "", System.currentTimeMillis()))
         return newFixedLengthResponse(Response.Status.OK, MIME_PLAINTEXT, "Success")
     }
 
-    private fun uploadDir(): File =
-        File(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir, "Browser Uploads").apply { mkdirs() }
-
-    private fun uniqueFile(dir: File, name: String): File {
-        var f = File(dir, name)
-        val dot = name.lastIndexOf('.')
-        val base = if (dot > 0) name.substring(0, dot) else name
-        val ext = if (dot > 0) name.substring(dot) else ""
-        var i = 1
-        while (f.exists()) f = File(dir, "$base (${i++})$ext")
-        return f
-    }
+    /** הגוף לא נקרא עד הסוף, ולכן אי אפשר להמשיך להשתמש בחיבור. */
+    private fun refuse(status: Response.Status): Response =
+        newFixedLengthResponse(status, MIME_PLAINTEXT, "Error").apply { addHeader("Connection", "close") }
 
     private fun metadata(uri: Uri): Pair<String, Long> {
         var name = "file_${System.currentTimeMillis()}"
@@ -172,11 +159,10 @@ class WebShareServer(private val context: Context, port: Int = 8080) : NanoHTTPD
                 const total = files.reduce((a, f) => a + f.size, 0) || 1; let done = 0, ok = 0;
                 for (const f of files) {
                   await new Promise(res => {
-                    const fd = new FormData(); fd.append('file', f, f.name);
-                    const x = new XMLHttpRequest(); x.open('POST', '/upload?k=' + encodeURIComponent(K));
+                    const x = new XMLHttpRequest(); x.open('POST', '/upload?k=' + encodeURIComponent(K) + '&name=' + encodeURIComponent(f.name));
                     x.upload.onprogress = e => { const p = Math.round((done + e.loaded) / total * 100); bar.style.width = p + '%'; pt.textContent = p + '%'; };
                     x.onload = () => { done += f.size; if (x.status === 200) ok++; res(); };
-                    x.onerror = () => res(); x.send(fd);
+                    x.onerror = () => res(); x.send(f.slice(0, f.size, 'application/octet-stream'));
                   });
                 }
                 msg.textContent = ok === files.length ? ('✅ נשלחו ' + ok + ' קבצים') : ('⚠️ נשלחו ' + ok + ' מתוך ' + files.length);

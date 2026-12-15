@@ -6,6 +6,7 @@ data class DiscoveredDevice(
     val ipAddress: String,
     val port: Int = 5050,
     val lastSeenTimestamp: Long = System.currentTimeMillis(),
+    val online: Boolean = true,
 )
 
 data class ChatMessage(
@@ -20,21 +21,7 @@ data class ChatMessage(
     val failed: Boolean = false,
 )
 
-enum class TransferState { IDLE, CONNECTING, SENDING, SUCCESS, FAILED }
-
 enum class TransferType { TEXT, FILE }
-
-data class TransferProgress(
-    val state: TransferState = TransferState.IDLE,
-    val type: TransferType = TransferType.TEXT,
-    val targetName: String = "",
-    val targetIp: String = "",
-    val filenameOrTitle: String = "",
-    val bytesTransferred: Long = 0L,
-    val totalBytes: Long = 0L,
-    val speedBytesPerSec: Long = 0L,
-    val errorMessage: String? = null,
-)
 
 data class TransferHistoryItem(
     val id: String,
@@ -59,9 +46,16 @@ data class HotspotInfo(
 data class WebShareUpload(
     val id: String,
     val filename: String,
-    val file: java.io.File,
+    val uri: String,
     val timestamp: Long,
 )
 
-/** קבלה בתהליך: שם, בתים שהתקבלו, סה"כ */
-data class ReceiveProgress(val name: String, val done: Long, val total: Long)
+/** שאלה "לקבל את הקובץ?" ממכשיר לא מוכר. */
+data class ReceiveQuestion(
+    val id: String,
+    val senderName: String,
+    val ip: String,
+    val fileName: String,
+    val size: Long,
+    val folder: Boolean,
+)

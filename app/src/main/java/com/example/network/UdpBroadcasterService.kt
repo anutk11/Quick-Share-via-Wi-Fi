@@ -24,7 +24,9 @@ import java.net.NetworkInterface
 class UdpBroadcasterService(
     private val myId: String,
     @Volatile var myName: String,
-    private val myPort: Int = Protocol.TCP_PORT,
+    /** שולח דרך רשת מסוימת, גם כשברירת המחדל של הטלפון היא הסלולר. */
+    private val networks: () -> List<android.net.Network> = { emptyList() },
+    @Volatile var myPort: Int = Protocol.TCP_PORT,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var broadcastJob: Job? = null
@@ -36,6 +38,7 @@ class UdpBroadcasterService(
         .put("port", myPort)
         .put("proto", Protocol.VERSION)
         .put("platform", Protocol.PLATFORM)
+        .put("caps", Protocol.CAPS)
         .toString().toByteArray(Charsets.UTF_8)
 
     fun startBroadcasting() {
@@ -51,6 +54,18 @@ class UdpBroadcasterService(
                             s.send(DatagramPacket(data, data.size, target, Protocol.UDP_PORT))
                         } catch (e: Exception) {
                             Log.v(TAG, "Broadcast to $target failed: ${e.message}")
+                        }
+                    }
+                    for (network in networks()) {
+                        // בלי זה השידור יוצא לפעמים רק לסלולר, והמחשב לא רואה את הטלפון
+                        runCatching {
+                            DatagramSocket().use { bound ->
+                                bound.broadcast = true
+                                network.bindSocket(bound)
+                                for (target in broadcastTargets()) runCatching {
+                                    bound.send(DatagramPacket(data, data.size, target, Protocol.UDP_PORT))
+                                }
+                            }
                         }
                     }
                     delay(3000)

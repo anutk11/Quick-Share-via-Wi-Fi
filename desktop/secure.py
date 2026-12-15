@@ -88,6 +88,10 @@ class SecureConn:
         data, self._buffer = self._buffer[:size], self._buffer[size:]
         return data
 
+    @property
+    def buffered(self):
+        return bool(self._buffer)
+
     def fileno(self):
         return self._sock.fileno()
 

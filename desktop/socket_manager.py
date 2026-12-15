@@ -426,6 +426,20 @@ class SocketManager:
             except OSError:
                 pass
 
+    @staticmethod
+    def _wait_for_data(conn, transfer):
+        """
+        ממתין לנתונים ובודק ביטול תוך כדי. (סגירת צד הקריאה כדי לשחרר recv לא מתאימה:
+        ב-Windows היא מנתקת את השולח לפני שהוא מקבל את ההודעה שבוטל.)
+        """
+        deadline = time.monotonic() + STALL_TIMEOUT
+        while not getattr(conn, 'buffered', False):
+            if select.select([conn], [], [], 0.5)[0]:
+                return
+            transfer.check()
+            if time.monotonic() > deadline:
+                raise ConnectionError("stalled")
+
     def _resume_path(self, header, sender_id, size):
         """הקובץ שבו נשמר החלק שכבר הגיע, אם השולח יודע להמשיך. המפתח כולל את זהות השולח."""
         fid = header.get('fid')
@@ -467,7 +481,6 @@ class SocketManager:
             # אותו מזהה בכל ניסיון, כדי שבחלון תישאר שורה אחת
             row = 'r' + os.path.basename(resume_path)[8:] if resume_path else None
             transfer = self.transfers.create('receive', name, sender_name, content_size, 'receiving', transfer_id=row)
-            transfer.on_cancel(lambda: conn.shutdown(socket.SHUT_RD))
             done = 0
             if resume_path:
                 if os.path.exists(resume_path):
@@ -482,8 +495,9 @@ class SocketManager:
             with open(part_path, 'ab') as f:
                 while left > 0:
                     try:
+                        self._wait_for_data(conn, transfer)
                         chunk = conn.recv(min(CHUNK, left))
-                    except OSError as exc:
+                    except (OSError, ValueError) as exc:     # ValueError: החיבור כבר נסגר
                         raise ConnectionError(str(exc)) from exc
                     if not chunk:
                         transfer.check()

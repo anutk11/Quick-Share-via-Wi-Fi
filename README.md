@@ -10,7 +10,10 @@
 - קבצים שמתקבלים נשמרים ב: הורדות › Wi-Fi Share
 
 ## הורדה
-ה-APK האחרון: לשונית **Releases** → `latest` → `QuickShareWiFi.apk`.
+- **טלפון:** [QuickShareWiFi.apk](https://github.com/anutk11/Quick-Share-via-Wi-Fi/releases/download/latest/QuickShareWiFi.apk)
+- **מחשב (Windows 10/11):** [YeshivaConnect.exe](https://github.com/anutk11/Quick-Share-via-Wi-Fi/releases/download/desktop/YeshivaConnect.exe)
+
+קוד תוכנת המחשב נמצא בתיקייה `desktop`, וקוד האפליקציה בתיקייה `app`.
 
 ## בנייה
 כל push ל-`main` בונה APK אוטומטית (GitHub Actions). לחתימה קבועה (כדי שעדכונים יותקנו מעל

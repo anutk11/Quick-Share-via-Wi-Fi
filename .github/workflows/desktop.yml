@@ -1,6 +1,6 @@
 name: Desktop app
 
-# בדיקות ובניית EXE לניסיון. הקובץ מופיע כ-artifact בעמוד הריצה, ולא מתפרסם ב-Releases.
+# בדיקות ובניית EXE. בכל ענף הקובץ מופיע כ-artifact בעמוד הריצה; מ-main הוא גם מתפרסם ב-Releases.
 on:
   push:
     branches-ignore: [builds]
@@ -46,3 +46,25 @@ jobs:
           name: YeshivaConnect
           path: desktop/dist/YeshivaConnect.exe
           retention-days: 14
+
+  publish:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: YeshivaConnect
+      # תגית נפרדת מזו של ה-APK ("latest"), כדי שבנייה של אחד לא תמחק את השני
+      - name: Publish release "desktop"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          sha256sum YeshivaConnect.exe
+          gh release delete desktop --yes --cleanup-tag 2>/dev/null || true
+          gh release create desktop YeshivaConnect.exe --target "$GITHUB_SHA" --latest=false \
+            --title "YeshivaConnect למחשב — build ${{ github.run_number }}" \
+            --notes "תוכנת Windows. נבנה אוטומטית מ-${{ github.sha }}"

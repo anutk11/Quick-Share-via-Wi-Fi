@@ -25,6 +25,9 @@ jobs:
       - run: pip install cryptography
       - name: Unit tests (against the real desktop app) and release build
         run: gradle :app:testReleaseUnitTest :app:assembleRelease :app:lintRelease --no-daemon --stacktrace
+      - name: Lint summary
+        if: always()
+        run: cat app/build/reports/lint-results-release.txt 2>/dev/null | grep -E '(Error|Warning):' | head -80 || true
       - uses: actions/upload-artifact@v4
         if: always()
         with:

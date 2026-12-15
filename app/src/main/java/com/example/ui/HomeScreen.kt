@@ -107,7 +107,7 @@ fun HomeScreen(vm: MainViewModel, contentPadding: PaddingValues, onOpenChat: (Di
                     Column(Modifier.weight(1f)) {
                         Text("שיתוף מהיר Wi-Fi", color = Brand, fontWeight = FontWeight.ExtraBold, fontSize = 22.sp)
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(myName, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(myName, Modifier.weight(1f, fill = false), fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             IconButton(onClick = { showRename = true }, modifier = Modifier.size(32.dp)) {
                                 Icon(Icons.Filled.Edit, contentDescription = "שנה שם", modifier = Modifier.size(16.dp))
                             }
@@ -273,7 +273,7 @@ private fun DeviceRow(d: DiscoveredDevice, verified: Boolean, encrypted: Boolean
             Gap(12)
             Column(Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(d.name, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(d.name, Modifier.weight(1f, fill = false), fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     if (verified) {
                         Gap(4)
                         Icon(Icons.Filled.Lock, contentDescription = "מאומת", tint = Success, modifier = Modifier.size(14.dp))

@@ -94,7 +94,7 @@ fun ChatScreen(vm: MainViewModel, device: DiscoveredDevice, contentPadding: Padd
         Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(target.name, fontWeight = FontWeight.Bold, fontSize = 18.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(target.name, Modifier.weight(1f, fill = false), fontWeight = FontWeight.Bold, fontSize = 18.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     if (vm.isVerified(target.id)) {
                         Gap(4)
                         Icon(Icons.Filled.Lock, contentDescription = "מאומת", tint = Success, modifier = Modifier.height(14.dp))

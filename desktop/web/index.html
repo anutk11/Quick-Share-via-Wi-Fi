@@ -282,6 +282,7 @@
             <div class="status-badge" id="net-status">מצב רשת: לא מחובר</div>
             <button class="btn-secondary" onclick="openCameraModal()"><i class="fa-solid fa-camera"></i> סרוק ברקוד</button>
             <button class="btn-secondary" onclick="openHotspotModal()"><i class="fa-solid fa-qrcode"></i> הצג QR</button>
+            <button class="btn-secondary" onclick="openRoomsModal()"><i class="fa-solid fa-users"></i> קבוצות ושיתוף מסך</button>
             <button class="btn-secondary" onclick="openWebShareModal()"><i class="fa-solid fa-globe"></i> שיתוף בדפדפן</button>
             <button class="btn-secondary" onclick="openSettingsModal()"><i class="fa-solid fa-gear"></i> הגדרות</button>
             <button class="btn-hotspot" onclick="startHotspot()"><i class="fa-solid fa-satellite-dish"></i> הפעל נקודה חמה</button>
@@ -446,6 +447,23 @@
         </div>
     </div>
 
+    <!-- קבוצות: צ'אט, שיתוף מסך וצפייה משותפת -->
+    <div class="modal-overlay" id="rooms-modal">
+        <div class="modal">
+            <button class="modal-close" onclick="closeModal('rooms-modal')">&times;</button>
+            <h2><i class="fa-solid fa-users"></i> קבוצות ושיתוף מסך</h2>
+            <p style="color:var(--text-muted); font-size:14px; margin-top:-8px;">
+                קבוצה היא חדר עם צ'אט, שיתוף מסך (כל המסך או חלון אחד) וצפייה משותפת בסרט.
+                חברים מצטרפים מהתוכנה, או מכל דפדפן בלי להתקין כלום, כשהם מחוברים לאותה רשת או לנקודה החמה שלך.
+            </p>
+            <div style="display:flex; gap:10px; margin:12px 0 18px;">
+                <input type="text" class="text-input" id="room-name" placeholder="שם הקבוצה, למשל: חברותא" maxlength="60" style="flex:1;" onkeypress="if(event.key==='Enter')createRoom()">
+                <button class="btn-primary" onclick="createRoom()">צור קבוצה</button>
+            </div>
+            <div id="rooms-list"></div>
+        </div>
+    </div>
+
     <!-- מודאל מצלמה לסריקת ברקוד -->
     <div class="modal-overlay" id="camera-modal">
         <div class="modal">
@@ -480,6 +498,7 @@
 
         eel.expose(update_contacts_from_backend);
         function update_contacts_from_backend(contacts) {
+            window.lastContacts = contacts;
             renderContacts(contacts);
         }
 
@@ -868,7 +887,7 @@
         }
 
         function loadInitialData() {
-            eel.get_contacts()(renderContacts);
+            eel.get_contacts()(update_contacts_from_backend);
             eel.get_my_name()(update_my_name);
         }
 
@@ -985,7 +1004,18 @@
 
                 const displayTime = msg.time ? msg.time.substring(11, 16) : '';
 
-                if (msg.type === 'link') {
+                if (msg.type === 'link' && /^http:\/\/[^/]+\/room\/[0-9a-f]+\?k=/.test(msg.content)) {
+                    // הזמנה לקבוצה
+                    const name = new URLSearchParams(msg.content.split('?')[1]).get('n') || 'קבוצה';
+                    const title = document.createElement('div');
+                    title.textContent = '👥 הזמנה לקבוצה "' + name + '"';
+                    title.style.marginBottom = '8px';
+                    const btn = document.createElement('button');
+                    btn.className = 'btn-primary';
+                    btn.textContent = 'הצטרף';
+                    btn.onclick = () => eel.room_join(msg.content)();
+                    contentText.append(title, btn);
+                } else if (msg.type === 'link') {
                     const link = document.createElement('span');
                     link.className = 'file-link';
                     link.innerText = msg.content;
@@ -1193,6 +1223,62 @@
         document.addEventListener('drop', handleDrop);
 
         // ------- שיתוף בדפדפן -------
+        // --- קבוצות ---
+        function openRoomsModal() {
+            document.getElementById('rooms-modal').classList.add('active');
+            eel.rooms_list()(renderRooms);
+        }
+
+        function createRoom() {
+            const input = document.getElementById('room-name');
+            eel.room_create(input.value.trim() || 'קבוצה')(rooms => { if (rooms) { input.value = ''; renderRooms(rooms); } });
+        }
+
+        function renderRooms(rooms) {
+            const box = document.getElementById('rooms-list');
+            box.textContent = '';
+            if (!rooms || !rooms.length) {
+                box.innerHTML = '<p style="color:var(--text-muted); text-align:center;">עדיין אין קבוצות פתוחות.</p>';
+                return;
+            }
+            for (const r of rooms) {
+                const card = document.createElement('div');
+                card.style.cssText = 'background:var(--input-bg); border-radius:12px; padding:14px; margin-bottom:12px;';
+                const status = [r.members + ' משתתפים'];
+                if (r.sharing) status.push('🖥️ משתפים מסך');
+                if (r.watching) status.push('🎬 ' + r.watching);
+                card.innerHTML = '<div style="display:flex; gap:14px; align-items:flex-start; flex-wrap:wrap;">' +
+                    '<div style="flex:1; min-width:200px;"><b class="room-title"></b><div class="room-status" style="color:var(--text-muted); font-size:13px; margin:4px 0 10px;"></div>' +
+                    '<div class="share-url-box"><span class="url room-url"></span></div>' +
+                    '<div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:10px;">' +
+                    '<button class="btn-primary room-open">פתח</button><button class="btn-mini room-copy">העתק קישור</button>' +
+                    '<select class="text-input room-invite" style="padding:6px 10px; width:auto;"><option value="">שלח הזמנה ל...</option></select>' +
+                    '<button class="btn-mini room-close">סגור קבוצה</button></div></div>' +
+                    '<div class="room-qr" style="background:#fff; padding:6px; border-radius:8px; line-height:0;"></div></div>';
+                card.querySelector('.room-title').textContent = r.name;
+                card.querySelector('.room-status').textContent = status.join(' · ');
+                card.querySelector('.room-url').textContent = r.url || '';
+                card.querySelector('.room-qr').innerHTML = r.qr_svg || '';
+                card.querySelector('.room-open').onclick = () => eel.room_open(r.id)();
+                card.querySelector('.room-copy').onclick = () => navigator.clipboard.writeText(r.url).then(() => show_notification('הועתק', 'הקישור הועתק'));
+                card.querySelector('.room-close').onclick = () => {
+                    if (confirm('לסגור את הקבוצה "' + r.name + '"? כל המשתתפים ינותקו.')) eel.room_delete(r.id)(renderRooms);
+                };
+                const invite = card.querySelector('.room-invite');
+                for (const c of (window.lastContacts || [])) {
+                    const o = document.createElement('option');
+                    o.value = c.id; o.textContent = c.name;
+                    invite.appendChild(o);
+                }
+                invite.onchange = () => {
+                    if (!invite.value) return;
+                    eel.room_invite(r.id, invite.value)(ok => show_notification(ok ? 'נשלח' : 'שגיאה', ok ? 'ההזמנה נשלחה' : 'לא ניתן לשלוח'));
+                    invite.value = '';
+                };
+                box.appendChild(card);
+            }
+        }
+
         function openWebShareModal() {
             document.getElementById('webshare-modal').classList.add('active');
             refreshWebShareUI();

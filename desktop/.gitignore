@@ -4,6 +4,7 @@ settings.json
 local_chat.db*
 Received_Files/
 Dropped_Files/
+Browser_Profiles/
 Browser_Uploads/
 Saved_Files/
 

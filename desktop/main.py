@@ -23,6 +23,8 @@ except ImportError:  # pragma: no cover
 
 import eel
 
+import browser_window
+from urllib.parse import quote, urlparse
 from database_manager import DatabaseManager
 from drop_server import DropServer
 from network_manager import NetworkManager, generate_key, generate_ssid, is_valid_key, is_valid_ssid
@@ -137,6 +139,9 @@ class ChatApp:
         self.sock.set_callback(self.handle_incoming_message)
         self.sock.transfers.sink = lambda snapshot: ui.update_transfer(snapshot)
         self.web_share.transfers = self.sock.transfers
+        self.web_share.rooms.host_name = lambda: self.my_name
+        # חלון בחירת קובץ רץ בתהליכון של הממשק, כמו שאר החלונות
+        self.web_share.rooms.pick_video = lambda: ui.call_in_loop(self._ask_video)
         self.sock.set_authorize_callback(self.authorize_incoming)
         self.sock.approve_callback = self.approve_incoming
         self.sock.secure_callback = self.secure_incoming
@@ -1023,6 +1028,74 @@ class ChatApp:
         ui.show_notification("נקודה חמה" if success else "שגיאת התחברות", message)
 
     # ------------------------- שיתוף בדפדפן (לחברים ללא התוכנה) -------------------------
+    # ------------------------- קבוצות -------------------------
+    def _rooms_ready(self):
+        """הקבוצות יושבות בשרת השיתוף בדפדפן; מפעילים אותו אם צריך."""
+        if not self.web_share.is_running() and not self.web_share.start():
+            ui.show_notification("שגיאה", "לא ניתן להפעיל את שרת השיתוף")
+            return False
+        return True
+
+    def rooms_list(self):
+        rooms = []
+        for r in self.web_share.rooms.summary():
+            room = self.web_share.rooms.rooms.get(r["id"])
+            url = self.web_share.room_url(room) if room else None
+            rooms.append(dict(r, url=url, qr_svg=self._qr_svg(url, 220) if url else None))
+        return rooms
+
+    def room_create(self, name):
+        if not self._rooms_ready():
+            return None
+        room = self.web_share.rooms.create(name)
+        self.room_open(room.id)
+        return self.rooms_list()
+
+    def room_open(self, room_id):
+        room = self.web_share.rooms.rooms.get(room_id)
+        if not room:
+            return False
+        url = self.web_share.room_url(room, local=True) + f"&app=1&name={quote(self.my_name)}"
+        browser_window.open_window(url, self._browser_profiles())
+        return True
+
+    def room_delete(self, room_id):
+        self.web_share.rooms.delete(room_id)
+        return self.rooms_list()
+
+    def room_invite(self, room_id, contact_id):
+        """שולח את הקישור כהודעה. בתוכנה הוא מוצג עם כפתור הצטרפות, ובטלפון נפתח בדפדפן."""
+        room = self.web_share.rooms.rooms.get(room_id)
+        contact = self._find_contact(contact_id=contact_id)
+        if not room or not contact:
+            return False
+        threading.Thread(target=self._send_and_save, args=(contact_id, contact['ip'], 'link', self.web_share.room_url(room)),
+                         daemon=True).start()
+        return True
+
+    def room_join(self, url):
+        """הצטרפות לקבוצה של מחשב אחר, מקישור שהגיע בהודעה."""
+        parsed = urlparse(str(url or ''))
+        if parsed.scheme != 'http' or not parsed.path.startswith('/room/'):
+            return False
+        browser_window.open_window(f"{url}&app=1&name={quote(self.my_name)}", self._browser_profiles())
+        return True
+
+    def _browser_profiles(self):
+        return os.path.join(self.base_dir, 'Browser_Profiles')
+
+    def _ask_video(self):
+        if not filedialog:
+            return None
+        root = tk.Tk()
+        root.withdraw()
+        root.attributes('-topmost', True)
+        try:
+            return filedialog.askopenfilename(title="בחר סרט לצפייה משותפת", filetypes=[
+                ("סרטים", "*.mp4 *.m4v *.webm *.mkv *.mov *.ogv"), ("כל הקבצים", "*.*")]) or None
+        finally:
+            root.destroy()
+
     def web_share_status(self):
         status = self.web_share.get_status()
         if status.get("url"):
@@ -1566,6 +1639,7 @@ def run(app, port=None, mode=None):
         app.list_connected_devices, app.web_share_status, app.web_share_start, app.web_share_stop,
         app.web_share_add_file, app.web_share_add_folder, app.web_share_remove, app.web_share_open_upload,
         app.web_share_locate_upload, app.web_share_remove_upload,
+        app.rooms_list, app.room_create, app.room_open, app.room_delete, app.room_invite, app.room_join,
     ):
         eel.expose(func)
     port = port or ChatApp._find_free_port(start_port=8000, max_attempts=20, host='127.0.0.1') or 8000

@@ -1,0 +1,585 @@
+<!DOCTYPE html>
+<html lang="he" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>קבוצה</title>
+<style>
+  :root { --bg:#0f172a; --panel:#1e293b; --line:#334155; --text:#f1f5f9; --muted:#94a3b8; --accent:#38bdf8; --ok:#34d399; --bad:#f87171; }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; background: var(--bg); color: var(--text); font-family: "Segoe UI", Arial, sans-serif; }
+  button { font: inherit; cursor: pointer; border: none; border-radius: 10px; padding: 9px 14px; background: var(--line); color: var(--text); }
+  button:hover:not(:disabled) { filter: brightness(1.15); }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  button.primary { background: var(--accent); color: #0b1220; font-weight: 600; }
+  button.danger { background: var(--bad); color: #1b0b0b; font-weight: 600; }
+  input, select { font: inherit; background: #0b1220; color: var(--text); border: 1px solid var(--line); border-radius: 10px; padding: 9px 12px; }
+  .hidden { display: none !important; }
+  .muted { color: var(--muted); font-size: 13px; }
+
+  #join { max-width: 380px; margin: 12vh auto; background: var(--panel); padding: 26px; border-radius: 16px; display: flex; flex-direction: column; gap: 12px; }
+  #join h1 { margin: 0; font-size: 22px; }
+
+  #app { height: 100%; display: grid; grid-template-columns: 1fr 340px; grid-template-rows: auto 1fr; }
+  header { grid-column: 1 / -1; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 10px 16px; background: var(--panel); border-bottom: 1px solid var(--line); }
+  header h1 { font-size: 18px; margin: 0; flex: 1; min-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #stage { position: relative; background: #000; display: flex; align-items: center; justify-content: center; min-height: 0; }
+  #stage video { width: 100%; height: 100%; object-fit: contain; background: #000; }
+  #placeholder { text-align: center; color: var(--muted); padding: 30px; max-width: 520px; line-height: 1.6; }
+  #tabs { position: absolute; top: 10px; right: 10px; display: flex; gap: 6px; z-index: 2; }
+  #tabs button.on { background: var(--accent); color: #0b1220; }
+  #overlay { position: absolute; bottom: 12px; left: 12px; display: flex; gap: 6px; align-items: center; z-index: 2; }
+  #stats { background: rgba(0,0,0,.55); padding: 4px 8px; border-radius: 8px; font-size: 12px; color: #cbd5e1; direction: ltr; }
+  #banner { position: absolute; top: 10px; left: 50%; transform: translateX(-50%); background: rgba(15,23,42,.9); padding: 8px 14px; border-radius: 10px; z-index: 3; max-width: 90%; text-align: center; }
+  #tap { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; background: rgba(0,0,0,.5); z-index: 4; }
+  #tap button { font-size: 18px; padding: 14px 22px; }
+
+  aside { display: flex; flex-direction: column; border-right: 1px solid var(--line); background: var(--panel); min-height: 0; }
+  #members { padding: 10px 14px; border-bottom: 1px solid var(--line); display: flex; flex-wrap: wrap; gap: 6px; }
+  .member { background: #0b1220; border-radius: 999px; padding: 4px 10px; font-size: 13px; }
+  .member.live { border: 1px solid var(--ok); }
+  #messages { flex: 1; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 8px; }
+  .msg { background: #0b1220; border-radius: 12px; padding: 8px 10px; max-width: 90%; align-self: flex-start; word-wrap: break-word; white-space: pre-wrap; }
+  .msg.mine { align-self: flex-end; background: #0c4a6e; }
+  .msg .who { font-size: 12px; color: var(--accent); margin-bottom: 2px; }
+  .msg.system { align-self: center; background: none; color: var(--muted); font-size: 12px; padding: 0; }
+  #composer { display: flex; gap: 8px; padding: 10px; border-top: 1px solid var(--line); }
+  #composer input { flex: 1; min-width: 0; }
+  #toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); background: #0b1220; border: 1px solid var(--line); padding: 10px 16px; border-radius: 10px; z-index: 9; max-width: 90%; }
+
+  @media (max-width: 800px) {
+    #app { grid-template-columns: 1fr; grid-template-rows: auto 45vh 1fr; }
+    aside { border-right: none; border-top: 1px solid var(--line); }
+  }
+</style>
+</head>
+<body>
+<div id="join">
+  <h1 id="join-title">הצטרפות לקבוצה</h1>
+  <div class="muted">השם שיוצג לשאר המשתתפים:</div>
+  <input id="join-name" maxlength="40" placeholder="השם שלך" autocomplete="name">
+  <button class="primary" id="join-btn">הצטרף</button>
+  <div id="join-error" class="muted"></div>
+</div>
+
+<div id="app" class="hidden">
+  <header>
+    <h1 id="title"></h1>
+    <button id="share-btn" class="primary" title="">🖥️ שתף מסך</button>
+    <select id="share-mode" title="איך לשדר">
+      <option value="movie">לסרטים ותנועה</option>
+      <option value="detail">למסמכים וטקסט חד</option>
+    </select>
+    <button id="watch-btn" class="hidden">🎬 צפייה משותפת בסרט</button>
+    <button id="watch-stop" class="hidden">הפסק סרט</button>
+    <button id="invite-btn">🔗 העתק קישור</button>
+  </header>
+
+  <section id="stage">
+    <div id="tabs" class="hidden">
+      <button data-tab="share">שיתוף מסך</button>
+      <button data-tab="watch">סרט</button>
+    </div>
+    <div id="placeholder">
+      <div style="font-size:42px">👥</div>
+      <p>כאן יוצג מסך משותף או סרט לצפייה משותפת.</p>
+      <p class="muted">לסרט מהמחשב המארח, "צפייה משותפת" חלקה יותר משיתוף מסך: כל משתתף מקבל את הקובץ המקורי, והניגון מסונכרן.</p>
+    </div>
+    <video id="share-video" class="hidden" autoplay playsinline></video>
+    <video id="watch-video" class="hidden" playsinline controls preload="auto" crossorigin="anonymous"></video>
+    <div id="banner" class="hidden"></div>
+    <div id="overlay"><span id="stats" class="hidden"></span><button id="fs-btn" class="hidden" title="מסך מלא">⛶</button></div>
+    <div id="tap" class="hidden"><button class="primary" id="tap-btn">▶ לחץ כדי להצטרף לצפייה</button></div>
+  </section>
+
+  <aside>
+    <div id="members"></div>
+    <div id="messages"></div>
+    <form id="composer" autocomplete="off">
+      <input id="text" maxlength="2000" placeholder="הודעה לקבוצה">
+      <button class="primary">שלח</button>
+    </form>
+  </aside>
+</div>
+<div id="toast" class="hidden"></div>
+
+<script>
+const ROOM = /*ROOM*/null;
+const params = new URLSearchParams(location.search);
+const KEY = params.get('k');
+const BASE = '/room/' + ROOM.id;
+const $ = id => document.getElementById(id);
+const isHost = ['127.0.0.1', 'localhost', '[::1]'].includes(location.hostname);
+const canShare = !!(navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia);
+
+let me = null, members = new Map(), share = null, watch = null, events = null;
+let clockOffset = 0, bestRtt = Infinity, stageTab = null;
+
+// ------------------------- עזר -------------------------
+function toast(text, ms) {
+  const t = $('toast');
+  t.textContent = text;
+  t.classList.remove('hidden');
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => t.classList.add('hidden'), ms || Math.max(3000, text.length * 70));
+}
+function serverNow() { return Date.now() + clockOffset; }
+function q(extra) {
+  let s = '?k=' + encodeURIComponent(KEY);
+  if (me) s += '&m=' + me.id + '&token=' + encodeURIComponent(me.token);
+  return s + (extra || '');
+}
+async function post(action, body) {
+  const r = await fetch(BASE + '/' + action + q(), { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: JSON.stringify(body || {}) });
+  return r.json().catch(() => ({}));
+}
+function send(body) { return post('send', body); }
+function sync(t, sentAt) {
+  const rtt = Date.now() - sentAt;
+  if (rtt <= bestRtt) { bestRtt = rtt; clockOffset = t - (sentAt + rtt / 2); }
+}
+async function measureClock() {
+  for (let i = 0; i < 4; i++) {
+    const sent = Date.now();
+    try { const r = await (await fetch(BASE + '/ping' + q())).json(); sync(r.t, sent); } catch (e) {}
+  }
+}
+
+// ------------------------- הצטרפות -------------------------
+document.title = ROOM.name + ' · קבוצה';
+$('join-title').textContent = 'הצטרפות ל"' + ROOM.name + '"';
+let savedName = params.get('name') || '';
+try { savedName = savedName || localStorage.getItem('room-name') || ''; } catch (e) {}
+$('join-name').value = savedName;
+$('join-btn').onclick = join;
+$('join-name').onkeydown = e => { if (e.key === 'Enter') join(); };
+
+async function join() {
+  const name = $('join-name').value.trim();
+  if (!name) { $('join-name').focus(); return; }
+  try { localStorage.setItem('room-name', name); } catch (e) {}
+  $('join-btn').disabled = true;
+  const sent = Date.now();
+  let state;
+  try {
+    const r = await fetch(BASE + '/join' + q(), { method: 'POST', headers: { 'Content-Type': 'text/plain' },
+      body: JSON.stringify({ name, app: params.get('app') === '1' }) });
+    state = await r.json();
+    if (!r.ok) throw new Error(state.error);
+  } catch (e) {
+    $('join-btn').disabled = false;
+    $('join-error').textContent = e.message === 'full' ? 'הקבוצה מלאה' : 'לא ניתן להצטרף. ייתכן שהקבוצה נסגרה או שהמחשב המארח לא זמין.';
+    return;
+  }
+  sync(state.t, sent);
+  me = state.me;
+  members = new Map(state.members.map(m => [m.id, m]));
+  $('join').classList.add('hidden');
+  $('app').classList.remove('hidden');
+  $('title').textContent = ROOM.name;
+  $('watch-btn').classList.toggle('hidden', !isHost);
+  if (!canShare) {
+    $('share-btn').disabled = true;
+    $('share-mode').classList.add('hidden');
+    $('share-btn').title = 'שיתוף מסך אפשרי מהתוכנה YeshivaConnect במחשב. מכאן אפשר לצפות ולכתוב בצ\'אט.';
+  }
+  state.messages.forEach(addMessage);
+  renderMembers();
+  connectEvents();
+  measureClock();
+  setInterval(measureClock, 30000);
+  onShare(state.share);
+  onWatch(state.watch, null);
+}
+
+function connectEvents() {
+  events = new EventSource(BASE + '/events' + q());
+  events.onmessage = e => handle(JSON.parse(e.data));
+  events.onerror = () => {
+    // השרת שכח אותנו (ניתוק ארוך): מצטרפים מחדש
+    if (events.readyState === EventSource.CLOSED) setTimeout(() => location.reload(), 2000);
+  };
+}
+
+window.addEventListener('pagehide', () => {
+  if (me) navigator.sendBeacon(BASE + '/leave' + q(), '{}');
+});
+
+function handle(ev) {
+  switch (ev.type) {
+    case 'chat': addMessage(ev.message); break;
+    case 'joined': members.set(ev.member.id, ev.member); renderMembers(); system(ev.member.name + ' הצטרף/ה'); break;
+    case 'left': {
+      const m = members.get(ev.id);
+      members.delete(ev.id);
+      closePeer(ev.id);
+      renderMembers();
+      if (m) system(m.name + ' יצא/ה');
+      break;
+    }
+    case 'renamed': if (members.has(ev.id)) { members.get(ev.id).name = ev.name; renderMembers(); } break;
+    case 'share': onShare(ev.share); break;
+    case 'signal': onSignal(ev.from, ev.data); break;
+    case 'watch': onWatch(ev.watch, ev.action); break;
+    case 'closed': events.close(); $('app').innerHTML = '<p style="padding:40px;text-align:center">המארח סגר את הקבוצה.</p>'; break;
+  }
+}
+
+// ------------------------- צ'אט -------------------------
+function addMessage(m) {
+  const box = $('messages');
+  const div = document.createElement('div');
+  div.className = 'msg' + (me && m.from === me.id ? ' mine' : '');
+  const who = document.createElement('div');
+  who.className = 'who';
+  who.textContent = m.name;
+  const text = document.createElement('div');
+  text.textContent = m.text;
+  div.append(who, text);
+  const stick = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
+  box.appendChild(div);
+  if (stick || div.classList.contains('mine')) box.scrollTop = box.scrollHeight;
+}
+function system(text) {
+  const div = document.createElement('div');
+  div.className = 'msg system';
+  div.textContent = text;
+  $('messages').appendChild(div);
+  $('messages').scrollTop = $('messages').scrollHeight;
+}
+$('composer').onsubmit = e => {
+  e.preventDefault();
+  const text = $('text').value.trim();
+  if (!text) return;
+  $('text').value = '';
+  send({ kind: 'chat', text });
+};
+function renderMembers() {
+  const box = $('members');
+  box.textContent = '';
+  for (const m of members.values()) {
+    const span = document.createElement('span');
+    span.className = 'member' + (share && share.by === m.id ? ' live' : '');
+    span.textContent = (share && share.by === m.id ? '🖥️ ' : '') + m.name + (me && m.id === me.id ? ' (אני)' : '');
+    box.appendChild(span);
+  }
+}
+$('invite-btn').onclick = async () => {
+  const link = ROOM.invite;
+  try { await navigator.clipboard.writeText(link); toast('הקישור הועתק. מי שמחובר לאותה רשת יכול לפתוח אותו בדפדפן.'); }
+  catch (e) { prompt('העתק את הקישור:', link); }
+};
+
+// ------------------------- במה -------------------------
+function updateStage() {
+  const both = !!share && !!watch;
+  if (!stageTab || (stageTab === 'share' && !share) || (stageTab === 'watch' && !watch)) stageTab = share ? 'share' : (watch ? 'watch' : null);
+  $('tabs').classList.toggle('hidden', !both);
+  document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('on', b.dataset.tab === stageTab));
+  $('share-video').classList.toggle('hidden', stageTab !== 'share');
+  $('watch-video').classList.toggle('hidden', stageTab !== 'watch');
+  $('placeholder').classList.toggle('hidden', !!stageTab);
+  $('fs-btn').classList.toggle('hidden', !stageTab);
+  $('stats').classList.toggle('hidden', stageTab !== 'share');
+}
+document.querySelectorAll('#tabs button').forEach(b => b.onclick = () => { stageTab = b.dataset.tab; updateStage(); });
+$('fs-btn').onclick = () => {
+  const v = stageTab === 'watch' ? $('watch-video') : $('stage');
+  if (document.fullscreenElement) document.exitFullscreen(); else v.requestFullscreen().catch(() => {});
+};
+$('share-video').ondblclick = () => $('fs-btn').click();
+function banner(text) {
+  $('banner').textContent = text || '';
+  $('banner').classList.toggle('hidden', !text);
+}
+
+// ------------------------- שיתוף מסך (WebRTC) -------------------------
+// כל צופה מקבל חיבור ישיר מהמשתף. אין שרתים חיצוניים: הכול ברשת המקומית.
+const peers = new Map();       // id -> RTCPeerConnection
+let localStream = null, wantRetries = 0;
+
+$('share-btn').onclick = () => (share && me && share.by === me.id) ? stopShare() : startShare();
+$('share-mode').onchange = () => {
+  if (!localStream) return;
+  applyMode();
+  send({ kind: 'share', on: true, mode: $('share-mode').value });
+};
+
+async function startShare() {
+  if (share && share.by !== me.id) { toast((members.get(share.by) || {}).name + ' כבר משתף. אפשר לשתף אחרי שיסיים.'); return; }
+  try {
+    // הדפדפן מציג חלון בחירה: כל המסך, חלון מסוים או לשונית. קול המחשב מועבר בשיתוף של מסך מלא.
+    localStream = await navigator.mediaDevices.getDisplayMedia({
+      video: { frameRate: { ideal: 30, max: 60 }, width: { max: 1920 }, height: { max: 1080 } },
+      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+      systemAudio: 'include', surfaceSwitching: 'include', selfBrowserSurface: 'exclude',
+    });
+  } catch (e) {
+    if (e.name !== 'NotAllowedError' && e.name !== 'AbortError') toast('לא ניתן לשתף את המסך: ' + e.message);
+    return;
+  }
+  applyMode();
+  localStream.getVideoTracks()[0].addEventListener('ended', stopShare);
+  const r = await send({ kind: 'share', on: true, mode: $('share-mode').value });
+  if (!r.ok) {
+    localStream.getTracks().forEach(t => t.stop());
+    localStream = null;
+    toast(r.by ? r.by + ' כבר משתף.' : 'לא ניתן להתחיל לשתף.');
+    return;
+  }
+  const v = $('share-video');
+  v.srcObject = localStream;
+  v.muted = true;
+  if (!localStream.getAudioTracks().length) toast('משתף בלי קול. כדי להעביר גם את הקול, בחר "כל המסך" וסמן "שתף גם את קול המערכת".', 7000);
+}
+
+function applyMode() {
+  const movie = $('share-mode').value === 'movie';
+  const track = localStream && localStream.getVideoTracks()[0];
+  if (track) track.contentHint = movie ? 'motion' : 'detail';
+  for (const pc of peers.values()) tune(pc);
+}
+
+function stopShare() {
+  if (!localStream) return;
+  localStream.getTracks().forEach(t => t.stop());
+  localStream = null;
+  for (const id of [...peers.keys()]) { signal(id, { type: 'bye' }); closePeer(id); }
+  send({ kind: 'share', on: false });
+}
+
+function onShare(s) {
+  const previous = share;
+  share = s;
+  const mine = share && me && share.by === me.id;
+  $('share-btn').textContent = mine ? '⏹ הפסק שיתוף' : '🖥️ שתף מסך';
+  $('share-btn').classList.toggle('danger', !!mine);
+  $('share-btn').classList.toggle('primary', !mine);
+  if (s && s.mode) $('share-mode').value = s.mode;
+  renderMembers();
+  if (!share) {
+    if (previous && !mine) { for (const id of [...peers.keys()]) closePeer(id); }
+    $('share-video').srcObject = null;
+    banner('');
+  } else if (!mine && (!previous || previous.by !== share.by)) {
+    for (const id of [...peers.keys()]) closePeer(id);
+    wantRetries = 0;
+    banner(share.name + ' משתף את המסך. מתחבר...');
+    signal(share.by, { type: 'want' });
+  }
+  stageTab = share ? 'share' : stageTab;
+  updateStage();
+}
+
+function signal(to, data) { return send({ kind: 'signal', to, data }); }
+
+function newPeer(id) {
+  closePeer(id);
+  const pc = new RTCPeerConnection({ iceServers: [] });
+  peers.set(id, pc);
+  pc.onicecandidate = e => { if (e.candidate) signal(id, { type: 'ice', candidate: e.candidate.toJSON() }); };
+  pc.onconnectionstatechange = () => {
+    if (pc.connectionState === 'connected') { banner(''); if (localStream) tune(pc); }
+    if (pc.connectionState === 'failed' && share && share.by === id && wantRetries < 3) {
+      wantRetries++;
+      banner('החיבור נכשל, מנסה שוב...');
+      setTimeout(() => signal(id, { type: 'want' }), 1500);
+    } else if (pc.connectionState === 'failed' && share && share.by === id) {
+      banner('לא ניתן להתחבר ישירות למחשב המשתף. ייתכן שחומת האש של Windows חוסמת את הדפדפן.');
+    }
+  };
+  return pc;
+}
+
+function closePeer(id) {
+  const pc = peers.get(id);
+  if (pc) { pc.close(); peers.delete(id); }
+}
+
+async function onSignal(from, data) {
+  if (data.type === 'want') {
+    if (!localStream) return;
+    const pc = newPeer(from);
+    for (const track of localStream.getTracks()) pc.addTrack(track, localStream);
+    preferHardwareCodec(pc);
+    await pc.setLocalDescription(await pc.createOffer());
+    signal(from, { type: 'offer', sdp: pc.localDescription.sdp });
+  } else if (data.type === 'offer') {
+    const pc = newPeer(from);
+    const stream = new MediaStream();
+    pc.ontrack = e => {
+      stream.addTrack(e.track);
+      // תור קבלה קטן: התמונה מגיעה כמעט בלי השהיה
+      try { e.receiver.jitterBufferTarget = share && share.mode === 'detail' ? 0 : 100; } catch (err) {}
+      const v = $('share-video');
+      if (v.srcObject !== stream) { v.srcObject = stream; v.muted = false; }
+      v.play().catch(() => askTap(() => v.play()));
+    };
+    await pc.setRemoteDescription({ type: 'offer', sdp: data.sdp });
+    await pc.setLocalDescription(await pc.createAnswer());
+    signal(from, { type: 'answer', sdp: pc.localDescription.sdp });
+  } else if (data.type === 'answer') {
+    const pc = peers.get(from);
+    if (pc) await pc.setRemoteDescription({ type: 'answer', sdp: data.sdp });
+  } else if (data.type === 'ice') {
+    const pc = peers.get(from);
+    if (pc) pc.addIceCandidate(data.candidate).catch(() => {});
+  } else if (data.type === 'bye') {
+    closePeer(from);
+  }
+}
+
+/** H.264 מקודד בכרטיס המסך ברוב המחשבים: פחות עומס על המעבד כשיש כמה צופים. */
+function preferHardwareCodec(pc) {
+  if (!RTCRtpSender.getCapabilities) return;
+  const caps = RTCRtpSender.getCapabilities('video');
+  if (!caps) return;
+  const rank = c => /h264/i.test(c.mimeType) ? 0 : /vp8/i.test(c.mimeType) ? 1 : 2;
+  const codecs = caps.codecs.slice().sort((a, b) => rank(a) - rank(b));
+  for (const t of pc.getTransceivers()) {
+    if (t.sender.track && t.sender.track.kind === 'video' && t.setCodecPreferences) {
+      try { t.setCodecPreferences(codecs); } catch (e) {}
+    }
+  }
+}
+
+/** בסרט: שומרים על תנועה חלקה. במסמך: שומרים על חדות. */
+async function tune(pc) {
+  const movie = $('share-mode').value === 'movie';
+  for (const sender of pc.getSenders()) {
+    if (!sender.track) continue;
+    const p = sender.getParameters();
+    if (!p.encodings || !p.encodings.length) p.encodings = [{}];
+    if (sender.track.kind === 'video') {
+      p.encodings[0].maxBitrate = movie ? 8000000 : 5000000;
+      p.encodings[0].maxFramerate = movie ? 60 : 30;
+      p.degradationPreference = movie ? 'maintain-framerate' : 'maintain-resolution';
+    } else {
+      p.encodings[0].maxBitrate = 192000;
+    }
+    p.encodings[0].priority = 'high';
+    p.encodings[0].networkPriority = 'high';
+    try { await sender.setParameters(p); } catch (e) {}
+  }
+}
+
+// מצב החיבור, לצופה: פריימים בשנייה ורזולוציה
+setInterval(async () => {
+  if (!share || !me || share.by === me.id) return;
+  const pc = peers.get(share.by);
+  if (!pc) return;
+  const stats = await pc.getStats();
+  stats.forEach(r => {
+    if (r.type === 'inbound-rtp' && r.kind === 'video' && r.frameHeight) {
+      $('stats').textContent = Math.round(r.framesPerSecond || 0) + ' fps · ' + r.frameHeight + 'p';
+      window.lastVideoStats = r;
+    }
+  });
+}, 2000);
+
+function askTap(action) {
+  $('tap').classList.remove('hidden');
+  $('tap-btn').onclick = () => { $('tap').classList.add('hidden'); action(); };
+}
+
+// ------------------------- צפייה משותפת -------------------------
+// כל אחד מנגן את הקובץ המקורי מהמחשב המארח. השרת זוכר "מתנגן מנקודה X מאז רגע T",
+// וכל דפדפן מתקן את עצמו לשם: קפיצה כשהפער גדול, ומהירות מעט שונה כשהוא קטן.
+const video = $('watch-video');
+// פעולות שהדף עצמו עשה (תיקון סנכרון) לא נשלחות לשאר המשתתפים
+let ownPlay = false, ownPause = false, ownSeek = false;
+
+$('watch-btn').onclick = async () => {
+  $('watch-btn').disabled = true;
+  const r = await post('pick-video');
+  $('watch-btn').disabled = false;
+  if (r.ok === false && !r.error) return;
+  if (r.error) toast('רק המחשב המארח יכול לבחור סרט.');
+};
+$('watch-stop').onclick = () => post('stop-video');
+
+function expected() {
+  if (!watch) return 0;
+  return watch.position + (watch.playing ? Math.max(0, serverNow() - watch.at) / 1000 : 0);
+}
+
+function ownPlayback(play) {
+  if (play) { ownPlay = true; return video.play().catch(() => { ownPlay = false; askTap(() => video.play()); }); }
+  ownPause = true;
+  video.pause();
+}
+
+function onWatch(w, action) {
+  const old = watch;
+  watch = w;
+  $('watch-stop').classList.toggle('hidden', !(watch && isHost));
+  if (!watch) {
+    video.pause();
+    video.removeAttribute('src');
+    video.querySelectorAll('track').forEach(t => t.remove());
+    video.load();
+    updateStage();
+    return;
+  }
+  if (!old || old.version !== watch.version) {
+    ownPlay = ownPause = ownSeek = false;
+    video.querySelectorAll('track').forEach(t => t.remove());
+    video.src = BASE + '/video' + q('&v=' + watch.version);
+    if (watch.subs) {
+      const track = document.createElement('track');
+      track.kind = 'subtitles'; track.srclang = 'he'; track.label = 'כתוביות'; track.default = true;
+      track.src = BASE + '/subs' + q('&v=' + watch.version);
+      video.appendChild(track);
+    }
+    system('🎬 ' + watch.name);
+    stageTab = 'watch';
+  } else if (action && watch.by && watch.by !== (me && me.name)) {
+    const verb = { play: 'הפעיל/ה', pause: 'עצר/ה', seek: 'דילג/ה' }[action];
+    if (verb) toast(watch.by + ' ' + verb, 1500);
+  }
+  updateStage();
+  correct(true);
+}
+
+video.addEventListener('play', () => { if (ownPlay) { ownPlay = false; return; } userAction('play'); });
+video.addEventListener('pause', () => { if (ownPause) { ownPause = false; return; } if (!video.ended) userAction('pause'); });
+video.addEventListener('seeked', () => { if (ownSeek) { ownSeek = false; return; } userAction('seek'); });
+video.addEventListener('error', () => {
+  if (!watch) return;
+  banner('הדפדפן לא מצליח לנגן את הקובץ הזה (סוג קידוד לא נתמך, למשל MKV עם HEVC). קובץ MP4 יעבוד, או שהמארח ישתף מסך.');
+});
+video.addEventListener('playing', () => banner(''));
+
+function userAction(action) {
+  if (!watch) return;
+  if (action === 'play' && watch.playing) return;
+  if (action === 'pause' && !watch.playing) return;
+  // מעדכנים מיד אצלנו, כדי שתיקון הסנכרון לא יחזיר אחורה לפני שהשרת ענה
+  watch = Object.assign({}, watch, { position: video.currentTime, at: serverNow(),
+    playing: action === 'seek' ? watch.playing : action === 'play', by: me.name });
+  send({ kind: 'watch', action, position: video.currentTime, version: watch.version });
+}
+
+function correct(force) {
+  if (!watch || video.readyState < 1) return;
+  const target = expected();
+  const diff = video.currentTime - target;
+  if (watch.playing && video.paused && !video.ended && !ownPlay) ownPlayback(true);
+  if (!watch.playing && !video.paused) ownPlayback(false);
+  if (Math.abs(diff) > (watch.playing ? 1.0 : 0.25) || (force && Math.abs(diff) > 0.25)) {
+    ownSeek = true;
+    video.currentTime = target + (watch.playing ? 0.15 : 0);
+    video.playbackRate = 1;
+  } else if (watch.playing && Math.abs(diff) > 0.06) {
+    video.playbackRate = Math.min(1.08, Math.max(0.92, 1 - diff * 0.5));
+  } else if (video.playbackRate !== 1) {
+    video.playbackRate = 1;
+  }
+}
+setInterval(() => correct(false), 500);
+video.addEventListener('loadedmetadata', () => correct(true));
+
+if (params.get('app') === '1' && savedName) join();
+</script>
+</body>
+</html>

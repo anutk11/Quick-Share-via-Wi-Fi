@@ -12,6 +12,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote, unquote, urlparse, parse_qs
 
+from rooms import RoomHub
 from sources import FileSource, FolderSource, SourceChanged, coalesce
 from transfers import TransferCancelled, TransferRegistry
 
@@ -262,6 +263,8 @@ class WebShareManager:
         self._host_ip_provider = host_ip_provider  # callable שמחזיר IP להצגה למשתמש
         self._upload_dir = os.path.abspath(upload_dir)
         self.on_upload_callback = None  # נקרא עם רשומת ההעלאה כשמתקבל קובץ מהדפדפן
+        self.rooms = RoomHub()
+        self.room_template = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'web', 'room.html')
         self.transfers = TransferRegistry()  # מוחלף ברישום של התוכנה, כדי שההתקדמות תופיע בחלון
 
     # ------------------------- ניהול פריטים -------------------------
@@ -386,7 +389,22 @@ class WebShareManager:
                 self._send_html(body, status=403)
                 return False
 
+            def _room(self, method):
+                """חדרים: לכל חדר קוד גישה משלו, נפרד מקוד השיתוף."""
+                parsed = urlparse(self.path)
+                if not parsed.path.startswith('/room/'):
+                    return False
+                query = {k: v[0] for k, v in parse_qs(parsed.query).items()}
+                parts = [p for p in parsed.path.split('/')[2:] if p]
+                try:
+                    manager.rooms.serve(self, method, parts, query, manager._room_page, manager._serve_media)
+                except (OSError, ValueError):
+                    pass
+                return True
+
             def do_GET(self):
+                if self._room('GET'):
+                    return
                 parsed = urlparse(self.path)
                 if parsed.path == '/favicon.ico':
                     self.send_response(404)
@@ -407,6 +425,8 @@ class WebShareManager:
                 self._send_html('<h1>404</h1>'.encode('utf-8'), status=404)
 
             def do_POST(self):
+                if self._room('POST'):
+                    return
                 parsed = urlparse(self.path)
                 if not self._authorized(parsed):
                     return
@@ -433,7 +453,8 @@ class WebShareManager:
         return None
 
     def stop(self):
-        """עוצר את השרת ומרוקן את רשימת השיתוף."""
+        """עוצר את השרת ומרוקן את רשימת השיתוף. גם הקבוצות נסגרות."""
+        self.rooms.close_all()
         server = self._server
         self._server = None
         self._actual_port = None
@@ -458,6 +479,56 @@ class WebShareManager:
                 ip = None
         ip = ip or '192.168.137.1'
         return f"http://{ip}:{self._actual_port}/?k={self._access_key}"
+
+    def _base_url(self):
+        ip = None
+        if self._host_ip_provider:
+            try:
+                ip = self._host_ip_provider()
+            except Exception:
+                ip = None
+        return f"http://{ip or '192.168.137.1'}:{self._actual_port}"
+
+    def room_url(self, room, local=False):
+        """local: הכתובת לחלון במחשב המארח עצמו (שם הדפדפן מרשה שיתוף מסך גם בלי https)."""
+        if self._actual_port is None:
+            return None
+        base = f"http://127.0.0.1:{self._actual_port}" if local else self._base_url()
+        return f"{base}/room/{room.id}?k={quote(room.key)}&n={quote(room.name)}"
+
+    def _room_page(self, room):
+        with open(self.room_template, encoding='utf-8') as f:
+            page = f.read()
+        data = {"id": room.id, "name": room.name, "invite": self.room_url(room)}
+        # הכנסה בטוחה לתוך <script>: בלי "</" שיסגור את התגית
+        blob = json.dumps(data, ensure_ascii=False).replace('</', '<\\/')
+        return page.replace('/*ROOM*/null', blob, 1).encode('utf-8')
+
+    def _serve_media(self, handler, path, content_type):
+        """קובץ וידאו לנגן: הדפדפן מבקש חלקים (Range) כדי לדלג ולהתחיל לנגן מיד."""
+        try:
+            source = FileSource(path)
+        except OSError:
+            handler.send_response(404)
+            handler.send_header('Content-Length', '0')
+            handler.end_headers()
+            return
+        total = source.size
+        span = self._parse_range(handler.headers.get('Range'), total)
+        if span:
+            source = FileSource(path, span[0], span[1] - span[0] + 1)
+        handler.send_response(206 if span else 200)
+        handler.send_header('Content-Type', content_type)
+        handler.send_header('Content-Length', str(source.size))
+        handler.send_header('Accept-Ranges', 'bytes')
+        if span:
+            handler.send_header('Content-Range', f'bytes {span[0]}-{span[1]}/{total}')
+        handler.end_headers()
+        try:
+            for chunk in source.chunks():
+                handler.wfile.write(chunk)
+        except (OSError, SourceChanged):
+            pass
 
     def get_status(self):
         return {
